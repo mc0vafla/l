@@ -1248,6 +1248,16 @@ static void pointer_handle_leave(void *data, struct wl_pointer *pointer, uint32_
         app.scrollbar_hovered = 0;
         app.needs_render = 1;
     }
+    if (app.sel_dragging) {
+        app.sel_dragging = 0;
+        if (!(app.sel_moved || app.sel_start_line != app.sel_end_line || app.sel_start_col != app.sel_end_col)) {
+            app.sel_active = 0;
+        }
+        app.needs_render = 1;
+    }
+    app.left_button_pressed = 0;
+    app.middle_button_pressed = 0;
+    app.dragging_scrollbar = 0;
 }
 
 static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
@@ -1634,6 +1644,10 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         }
 
         if ((keycode == 36 || sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) && shift && !app.is_altscreen) {
+            if (app.sel_active || app.sel_dragging) {
+                app.sel_active = 0;
+                app.sel_dragging = 0;
+            }
             pty_write("\\\n", 2);
             app.scrollback_offset = 0;
             app.needs_render = 1;
@@ -1652,6 +1666,11 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         }
 
         if (ctrl && !alt && !shift && (sym == XKB_KEY_c || sym == XKB_KEY_C)) {
+            if (app.sel_active || app.sel_dragging) {
+                app.sel_active = 0;
+                app.sel_dragging = 0;
+                app.needs_render = 1;
+            }
             app.scrollback_offset = 0;
             if (app.is_altscreen) {
                 pty_write("\x03", 1);
@@ -1698,6 +1717,11 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         }
 
         if (len > 0) {
+            if (app.sel_active || app.sel_dragging) {
+                app.sel_active = 0;
+                app.sel_dragging = 0;
+                app.needs_render = 1;
+            }
             if (alt && len < (int)sizeof(buf) - 1) {
                 memmove(buf + 1, buf, len);
                 buf[0] = '\033';
@@ -1720,6 +1744,16 @@ static void keyboard_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl
     app.alt_pressed = 0;
     app.ctrl_pressed = 0;
     app.shift_pressed = 0;
+    if (app.sel_dragging) {
+        app.sel_dragging = 0;
+        if (!(app.sel_moved || app.sel_start_line != app.sel_end_line || app.sel_start_col != app.sel_end_col)) {
+            app.sel_active = 0;
+        }
+        app.needs_render = 1;
+    }
+    app.left_button_pressed = 0;
+    app.middle_button_pressed = 0;
+    app.dragging_scrollbar = 0;
 }
 
 static void keyboard_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *k2) {

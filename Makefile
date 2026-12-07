@@ -19,4 +19,4 @@ l-term: src/main.c src/xdg-shell-protocol.c
 	$(CC) $(CFLAGS) -o $@ src/main.c src/xdg-shell-protocol.c $(LIBS)
 
 clean:
-	rm -f l src/xdg-shell-protocol.c src/xdg-shell-client-protocol.h
+	rm -f l-term src/xdg-shell-protocol.c src/xdg-shell-client-protocol.h

@@ -1953,18 +1953,57 @@ static const struct wl_registry_listener registry_listener = {
     .global_remove = registry_global_remove,
 };
 
+static char *join_args(const char *first, int argc, char *argv[], int start_idx) {
+    size_t total_len = 0;
+    if (first) {
+        total_len += strlen(first);
+    }
+    for (int i = start_idx; i < argc; i++) {
+        if (total_len > 0 || i > start_idx) {
+            total_len += 1;
+        }
+        total_len += strlen(argv[i]);
+    }
+    char *res = malloc(total_len + 1);
+    if (!res) return NULL;
+    char *p = res;
+    if (first) {
+        size_t len = strlen(first);
+        memcpy(p, first, len);
+        p += len;
+    }
+    for (int i = start_idx; i < argc; i++) {
+        if (p != res) {
+            *p++ = ' ';
+        }
+        size_t len = strlen(argv[i]);
+        memcpy(p, argv[i], len);
+        p += len;
+    }
+    *p = '\0';
+    return res;
+}
+
 int main(int argc, char *argv[]) {
     int opt;
-    while ((opt = getopt(argc, argv, "c:e:")) != -1) {
+    const char *cmd_first = NULL;
+    int has_cmd_opt = 0;
+    while ((opt = getopt(argc, argv, "+c:e:")) != -1) {
         switch (opt) {
             case 'c':
             case 'e':
-                app.execute_cmd = optarg;
+                cmd_first = optarg;
+                has_cmd_opt = 1;
                 break;
             default:
-                fprintf(stderr, "Usage: %s [-c command] [-e command]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [-c command] [-e command] [command [args...]]\n", argv[0]);
                 exit(EXIT_FAILURE);
         }
+        if (has_cmd_opt) break;
+    }
+
+    if (has_cmd_opt || optind < argc) {
+        app.execute_cmd = join_args(cmd_first, argc, argv, optind);
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -2196,6 +2235,7 @@ int main(int argc, char *argv[]) {
     free(app.render_row_cells);
     free(app.render_glyphs);
     free(app.clipboard_text);
+    free(app.execute_cmd);
     if (app.frame_callback) wl_callback_destroy(app.frame_callback);
     cleanup_buffer();
     cleanup_shm();

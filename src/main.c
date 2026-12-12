@@ -22,7 +22,6 @@
 #include <cairo/cairo.h>
 #include <pango/pangocairo.h>
 #include <vterm.h>
-#include <ctype.h>
 
 #include "xdg-shell-client-protocol.h"
 #include "../lib/jsmn.h"
@@ -1718,95 +1717,6 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
              sym == XKB_KEY_Cyrillic_es || sym == XKB_KEY_Cyrillic_ES) &&
             app.sel_active) {
             copy_selection_to_clipboard(serial);
-            return;
-        }
-
-        if (alt && !ctrl && !shift && (sym == XKB_KEY_v || sym == XKB_KEY_V)) {
-            char dump_path[] = "/tmp/l-term-history-XXXXXX";
-            int dump_fd = mkstemp(dump_path);
-            if (dump_fd >= 0) {
-                int total_lines = 0;
-                int max_lines = 65536;
-                char **lines = malloc(sizeof(char*) * max_lines);
-
-                if (app.scrollback_count > 0) {
-                    VTermScreenCell *row_cells = malloc(sizeof(VTermScreenCell) * app.cols);
-                    if (row_cells) {
-                        for (int i = 0; i < app.scrollback_count && total_lines < max_lines; i++) {
-                            get_scrollback_line(i, row_cells, app.cols);
-                            char line_buf[4096];
-                            int line_len = 0;
-                            for (int c = 0; c < app.cols; c++) {
-                                if (row_cells[c].chars[0] == (uint32_t)-1) continue;
-                                char utf8[16] = {0};
-                                int len = get_cell_str(&row_cells[c], utf8);
-                                if (line_len + len < (int)sizeof(line_buf)) {
-                                    memcpy(line_buf + line_len, utf8, len);
-                                    line_len += len;
-                                }
-                            }
-                            while (line_len > 0 && (line_buf[line_len - 1] == ' ' || line_buf[line_len - 1] == '\t')) {
-                                line_len--;
-                            }
-                            line_buf[line_len] = '\0';
-                            lines[total_lines++] = strdup(line_buf);
-                        }
-                        free(row_cells);
-                    }
-                }
-
-                VTermScreenCell *row_cells = malloc(sizeof(VTermScreenCell) * app.cols);
-                if (row_cells) {
-                    for (int r = 0; r < app.rows && total_lines < max_lines; r++) {
-                        char line_buf[4096];
-                        int line_len = 0;
-                        for (int c = 0; c < app.cols; c++) {
-                            VTermScreenCell cell;
-                            vterm_screen_get_cell(app.vtscreen, (VTermPos){r, c}, &cell);
-                            if (cell.chars[0] == (uint32_t)-1) continue;
-                            char utf8[16] = {0};
-                            int len = get_cell_str(&cell, utf8);
-                            if (line_len + len < (int)sizeof(line_buf)) {
-                                memcpy(line_buf + line_len, utf8, len);
-                                line_len += len;
-                            }
-                        }
-                        while (line_len > 0 && (line_buf[line_len - 1] == ' ' || line_buf[line_len - 1] == '\t')) {
-                            line_len--;
-                        }
-                        line_buf[line_len] = '\0';
-                        lines[total_lines++] = strdup(line_buf);
-                    }
-                    free(row_cells);
-                }
-
-                while (total_lines > 0) {
-                    int empty = 1;
-                    for (int i = 0; lines[total_lines - 1][i] != '\0'; i++) {
-                        if (!isspace((unsigned char)lines[total_lines - 1][i])) {
-                            empty = 0;
-                            break;
-                        }
-                    }
-                    if (empty) {
-                        free(lines[total_lines - 1]);
-                        total_lines--;
-                    } else {
-                        break;
-                    }
-                }
-
-                for (int i = 0; i < total_lines; i++) {
-                    dprintf(dump_fd, "%s\n", lines[i]);
-                    free(lines[i]);
-                }
-                free(lines);
-                close(dump_fd);
-
-                char cmd[512];
-                snprintf(cmd, sizeof(cmd), "\x15nvim + %s; rm -f %s\r", dump_path, dump_path);
-                pty_write(cmd, strlen(cmd));
-            }
             return;
         }
 

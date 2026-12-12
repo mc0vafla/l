@@ -80,6 +80,8 @@ typedef struct {
     struct wl_surface *cursor_surface;
     int current_cursor_is_text;
 
+    int shm_fd;
+    struct wl_shm_pool *shm_pool;
     void *shm_data;
     size_t shm_size;
     int buf_width, buf_height;
@@ -87,6 +89,15 @@ typedef struct {
     cairo_t *cr;
     PangoLayout *pango_layout;
     PangoFontDescription *font_desc;
+    cairo_scaled_font_t *scaled_font;
+    unsigned long ascii_glyphs[128];
+    unsigned char ascii_glyph_valid[128];
+    double font_baseline;
+
+    VTermScreenCell *render_row_cells;
+    int render_row_cells_cap;
+    cairo_glyph_t *render_glyphs;
+    int render_glyphs_cap;
 
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
@@ -164,11 +175,13 @@ typedef struct {
     int inotify_wd;
 } Term;
 
-static Term app = {0};
+static Term app = { .shm_fd = -1, .inotify_fd = -1, .inotify_wd = -1 };
 
 static void render(void);
 static void create_buffer(void);
 static void cleanup_buffer(void);
+static void cleanup_shm(void);
+static void update_font(void);
 static void resize_pty(void);
 static void update_cursor_shape(uint32_t serial);
 static const struct wl_callback_listener frame_listener;
@@ -445,11 +458,6 @@ static void copy_selection_to_clipboard(uint32_t serial) {
     }
 
     for (int line = s_line; line <= e_line; line++) {
-        int line_cols = app.cols;
-        if (line < app.scrollback_count && app.sb_lines && app.sb_lines[line].cells) {
-            if (app.sb_lines[line].cols > line_cols) {
-            }
-        }
         get_abs_line_cells(line, row_cells, app.cols);
 
         int c_start = (line == s_line) ? s_col : 0;
@@ -718,39 +726,36 @@ static int create_shm_file(off_t size) {
     return fd;
 }
 
+static void cleanup_shm(void) {
+    if (app.shm_pool) { wl_shm_pool_destroy(app.shm_pool); app.shm_pool = NULL; }
+    if (app.shm_data && app.shm_size > 0) { munmap(app.shm_data, app.shm_size); app.shm_data = NULL; app.shm_size = 0; }
+    if (app.shm_fd >= 0) { close(app.shm_fd); app.shm_fd = -1; }
+}
+
 static void cleanup_buffer(void) {
-    if (app.frame_callback) { wl_callback_destroy(app.frame_callback); app.frame_callback = NULL; }
     if (app.cr) { cairo_destroy(app.cr); app.cr = NULL; }
-    if (app.pango_layout) { g_object_unref(app.pango_layout); app.pango_layout = NULL; }
-    if (app.font_desc) { pango_font_description_free(app.font_desc); app.font_desc = NULL; }
     if (app.cairo_surface) { cairo_surface_destroy(app.cairo_surface); app.cairo_surface = NULL; }
     if (app.buffer) { wl_buffer_destroy(app.buffer); app.buffer = NULL; }
-    if (app.shm_data && app.shm_size > 0) { munmap(app.shm_data, app.shm_size); app.shm_data = NULL; app.shm_size = 0; }
     app.buf_width = 0;
     app.buf_height = 0;
 }
 
-static void create_buffer(void) {
-    if (app.width <= 0 || app.height <= 0) return;
-    cleanup_buffer();
-    int stride = app.width * 4;
-    int size = stride * app.height;
-    app.shm_size = size;
-    int fd = create_shm_file(size);
-    if (fd < 0) return;
-    app.shm_data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (app.shm_data == MAP_FAILED) { close(fd); app.shm_data = NULL; return; }
-    struct wl_shm_pool *pool = wl_shm_create_pool(app.shm, fd, size);
-    app.buffer = wl_shm_pool_create_buffer(pool, 0, app.width, app.height, stride, WL_SHM_FORMAT_ARGB8888);
-    wl_shm_pool_destroy(pool);
-    close(fd);
-    app.buf_width = app.width;
-    app.buf_height = app.height;
-    app.cairo_surface = cairo_image_surface_create_for_data(app.shm_data, CAIRO_FORMAT_ARGB32, app.width, app.height, stride);
-    app.cr = cairo_create(app.cairo_surface);
-    app.pango_layout = pango_cairo_create_layout(app.cr);
+static void update_font(void) {
+    if (!app.cr) return;
+
+    if (!app.pango_layout) {
+        app.pango_layout = pango_cairo_create_layout(app.cr);
+    } else {
+        pango_cairo_update_layout(app.cr, app.pango_layout);
+    }
+
+    if (app.font_desc) {
+        pango_font_description_free(app.font_desc);
+        app.font_desc = NULL;
+    }
     app.font_desc = pango_font_description_from_string(app.font_name);
     pango_layout_set_font_description(app.pango_layout, app.font_desc);
+
     PangoContext *context = pango_layout_get_context(app.pango_layout);
     PangoFontMetrics *metrics = pango_context_get_metrics(context, app.font_desc, NULL);
     app.font_width = pango_font_metrics_get_approximate_char_width(metrics) / PANGO_SCALE;
@@ -758,6 +763,73 @@ static void create_buffer(void) {
     pango_font_metrics_unref(metrics);
     if (app.font_width <= 0) app.font_width = 8;
     if (app.font_height <= 0) app.font_height = 16;
+
+    pango_layout_set_text(app.pango_layout, "Mg", 2);
+    app.font_baseline = (double)pango_layout_get_baseline(app.pango_layout) / (double)PANGO_SCALE;
+
+    if (app.scaled_font) {
+        cairo_scaled_font_destroy(app.scaled_font);
+        app.scaled_font = NULL;
+    }
+    memset(app.ascii_glyph_valid, 0, sizeof(app.ascii_glyph_valid));
+
+    PangoFont *pfont = pango_context_load_font(context, app.font_desc);
+    if (pfont) {
+        cairo_scaled_font_t *sf = pango_cairo_font_get_scaled_font(PANGO_CAIRO_FONT(pfont));
+        if (sf) {
+            app.scaled_font = cairo_scaled_font_reference(sf);
+            for (int c = 33; c <= 126; c++) {
+                char ch = (char)c;
+                cairo_glyph_t *glyphs = NULL;
+                int num_glyphs = 0;
+                if (cairo_scaled_font_text_to_glyphs(app.scaled_font, 0.0, 0.0, &ch, 1,
+                                                     &glyphs, &num_glyphs, NULL, NULL, NULL) == CAIRO_STATUS_SUCCESS) {
+                    if (num_glyphs == 1 && glyphs && glyphs[0].index != 0) {
+                        app.ascii_glyphs[c] = glyphs[0].index;
+                        app.ascii_glyph_valid[c] = 1;
+                    }
+                    if (glyphs) cairo_glyph_free(glyphs);
+                }
+            }
+        }
+        g_object_unref(pfont);
+    }
+}
+
+static void create_buffer(void) {
+    if (app.width <= 0 || app.height <= 0) return;
+    cleanup_buffer();
+
+    int stride = app.width * 4;
+    size_t needed_size = (size_t)stride * (size_t)app.height;
+
+    if (!app.shm_pool || needed_size > app.shm_size || app.shm_size > needed_size * 4) {
+        cleanup_shm();
+        size_t alloc_size = needed_size + (needed_size / 4);
+        int fd = create_shm_file((off_t)alloc_size);
+        if (fd < 0) return;
+        void *data = mmap(NULL, alloc_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (data == MAP_FAILED) {
+            close(fd);
+            return;
+        }
+        app.shm_fd = fd;
+        app.shm_data = data;
+        app.shm_size = alloc_size;
+        app.shm_pool = wl_shm_create_pool(app.shm, fd, (int32_t)alloc_size);
+    }
+
+    app.buffer = wl_shm_pool_create_buffer(app.shm_pool, 0, app.width, app.height, stride, WL_SHM_FORMAT_ARGB8888);
+    app.buf_width = app.width;
+    app.buf_height = app.height;
+    app.cairo_surface = cairo_image_surface_create_for_data(app.shm_data, CAIRO_FORMAT_ARGB32, app.width, app.height, stride);
+    app.cr = cairo_create(app.cairo_surface);
+
+    if (!app.pango_layout) {
+        update_font();
+    } else {
+        pango_cairo_update_layout(app.cr, app.pango_layout);
+    }
 }
 
 static inline void indexed_color_to_rgb(int idx, double *r, double *g, double *b) {
@@ -845,8 +917,44 @@ static void update_cursor_shape(uint32_t serial) {
     }
 }
 
+static void sync_size_and_buffer(void) {
+    if (!app.buffer || app.buf_width != app.width || app.buf_height != app.height) {
+        create_buffer();
+        int pr = get_padding_right();
+        int calc_cols = (app.width - app.padding_x - pr) / (app.font_width > 0 ? app.font_width : 8);
+        int calc_rows = (app.height - (app.padding_y * 2)) / (app.font_height > 0 ? app.font_height : 16);
+        int new_cols = calc_cols < MIN_VTERM_COLS ? MIN_VTERM_COLS : calc_cols;
+        int new_rows = calc_rows < MIN_VTERM_ROWS ? MIN_VTERM_ROWS : calc_rows;
+        if (new_cols != app.cols || new_rows != app.rows) {
+            app.cols = new_cols;
+            app.rows = new_rows;
+            if (app.vterm) vterm_set_size(app.vterm, app.rows, app.cols);
+            resize_pty();
+        }
+    }
+}
+
 static void render(void) {
-    if (!app.configured || !app.cr || !app.surface || !app.buffer || !app.vtscreen || !app.pango_layout) return;
+    if (!app.configured || !app.surface || !app.vtscreen) return;
+
+    sync_size_and_buffer();
+    if (!app.cr || !app.buffer || !app.pango_layout) return;
+
+    if (app.render_row_cells_cap < app.cols) {
+        VTermScreenCell *tmp = realloc(app.render_row_cells, sizeof(VTermScreenCell) * (size_t)app.cols);
+        if (!tmp) return;
+        app.render_row_cells = tmp;
+        app.render_row_cells_cap = app.cols;
+    }
+    if (app.render_glyphs_cap < app.cols) {
+        cairo_glyph_t *tmp = realloc(app.render_glyphs, sizeof(cairo_glyph_t) * (size_t)app.cols);
+        if (!tmp) return;
+        app.render_glyphs = tmp;
+        app.render_glyphs_cap = app.cols;
+    }
+
+    VTermScreenCell *row_cells = app.render_row_cells;
+    cairo_glyph_t *glyphs = app.render_glyphs;
 
     double bg_r = ((app.bg_color >> 16) & 0xFF) / 255.0;
     double bg_g = ((app.bg_color >> 8) & 0xFF) / 255.0;
@@ -860,89 +968,151 @@ static void render(void) {
 
     cairo_save(app.cr);
     cairo_translate(app.cr, (double)app.padding_x, (double)app.padding_y);
+    if (app.scaled_font) {
+        cairo_set_scaled_font(app.cr, app.scaled_font);
+    }
 
     double default_fg_r = ((app.fg_color >> 16) & 0xFF) / 255.0;
     double default_fg_g = ((app.fg_color >> 8) & 0xFF) / 255.0;
     double default_fg_b = (app.fg_color & 0xFF) / 255.0;
-
-    VTermScreenCell *sb_row = malloc(sizeof(VTermScreenCell) * app.cols);
-    if (!sb_row) {
-        cairo_restore(app.cr);
-        return;
-    }
 
     int s_line = 0, s_col = 0, e_line = 0, e_col = 0;
     if (app.sel_active) {
         get_normalized_selection(&s_line, &s_col, &e_line, &e_col);
     }
 
+    double fw_unit = (double)app.font_width;
+    double fh_unit = (double)app.font_height;
+
     for (int row = 0; row < app.rows; row++) {
         int target_row = row - app.scrollback_offset;
         int abs_line = app.scrollback_count + target_row;
+        double y = (double)row * fh_unit;
 
         if (target_row < 0) {
-            int sb_idx = app.scrollback_count + target_row;
-            get_scrollback_line(sb_idx, sb_row, app.cols);
+            get_scrollback_line(app.scrollback_count + target_row, row_cells, app.cols);
+        } else {
+            for (int c = 0; c < app.cols; c++) {
+                vterm_screen_get_cell(app.vtscreen, (VTermPos){target_row, c}, &row_cells[c]);
+            }
         }
 
-        for (int col = 0; col < app.cols; col++) {
-            VTermScreenCell cell;
-            if (target_row < 0) {
-                cell = sb_row[col];
-            } else {
-                vterm_screen_get_cell(app.vtscreen, (VTermPos){target_row, col}, &cell);
-            }
+        int bg_run_start = -1;
+        int bg_run_cols = 0;
+        double bg_run_r = 0.0, bg_run_g = 0.0, bg_run_b = 0.0;
+        int row_has_underline = 0;
 
+        for (int col = 0; col < app.cols; col++) {
+            const VTermScreenCell *cell = &row_cells[col];
+            int cell_w = get_cell_width(cell);
             int selected = is_cell_selected(abs_line, col, s_line, s_col, e_line, e_col);
+            if (cell->attrs.underline != 0) row_has_underline = 1;
 
             double cr, cg, cb, cbg_r, cbg_g, cbg_b;
             int has_bg = 0;
-            get_cell_colors(&cell, default_fg_r, default_fg_g, default_fg_b, bg_r, bg_g, bg_b,
+            get_cell_colors(cell, default_fg_r, default_fg_g, default_fg_b, bg_r, bg_g, bg_b,
                             &cr, &cg, &cb, &cbg_r, &cbg_g, &cbg_b, &has_bg);
 
-            int is_underline = (cell.attrs.underline != 0);
-            int has_char = (cell.chars[0] && cell.chars[0] != ' ' && cell.chars[0] != (uint32_t)-1);
-
-            if (!has_char && !has_bg && !is_underline && !selected) continue;
-
-            int cell_w = get_cell_width(&cell);
-            double x = (double)(col * app.font_width);
-            double y = (double)(row * app.font_height);
-            double fw = (double)(app.font_width * cell_w);
-            double fh = (double)app.font_height;
-
-            if (selected) {
-                cairo_set_source_rgb(app.cr, default_fg_r, default_fg_g, default_fg_b);
-                cairo_rectangle(app.cr, x, y, fw, fh);
+            if (selected || has_bg) {
+                double er = selected ? default_fg_r : cbg_r;
+                double eg = selected ? default_fg_g : cbg_g;
+                double eb = selected ? default_fg_b : cbg_b;
+                if (bg_run_start >= 0 && er == bg_run_r && eg == bg_run_g && eb == bg_run_b) {
+                    bg_run_cols += cell_w;
+                } else {
+                    if (bg_run_start >= 0) {
+                        cairo_set_source_rgb(app.cr, bg_run_r, bg_run_g, bg_run_b);
+                        cairo_rectangle(app.cr, (double)bg_run_start * fw_unit, y, (double)bg_run_cols * fw_unit, fh_unit);
+                        cairo_fill(app.cr);
+                    }
+                    bg_run_start = col;
+                    bg_run_cols = cell_w;
+                    bg_run_r = er;
+                    bg_run_g = eg;
+                    bg_run_b = eb;
+                }
+            } else if (bg_run_start >= 0) {
+                cairo_set_source_rgb(app.cr, bg_run_r, bg_run_g, bg_run_b);
+                cairo_rectangle(app.cr, (double)bg_run_start * fw_unit, y, (double)bg_run_cols * fw_unit, fh_unit);
                 cairo_fill(app.cr);
-            } else if (has_bg) {
-                cairo_set_source_rgb(app.cr, cbg_r, cbg_g, cbg_b);
-                cairo_rectangle(app.cr, x, y, fw, fh);
-                cairo_fill(app.cr);
+                bg_run_start = -1;
             }
 
-            if (has_char) {
-                char utf8[16] = {0};
-                int len = get_cell_str(&cell, utf8);
-                if (selected) {
-                    cairo_set_source_rgb(app.cr, bg_r, bg_g, bg_b);
+            if (cell_w == 2) col++;
+        }
+        if (bg_run_start >= 0) {
+            cairo_set_source_rgb(app.cr, bg_run_r, bg_run_g, bg_run_b);
+            cairo_rectangle(app.cr, (double)bg_run_start * fw_unit, y, (double)bg_run_cols * fw_unit, fh_unit);
+            cairo_fill(app.cr);
+        }
+
+        int glyph_count = 0;
+        double cur_fg_r = -1.0, cur_fg_g = -1.0, cur_fg_b = -1.0;
+
+        for (int col = 0; col < app.cols; col++) {
+            const VTermScreenCell *cell = &row_cells[col];
+            int cell_w = get_cell_width(cell);
+            int has_char = (cell->chars[0] && cell->chars[0] != ' ' && cell->chars[0] != (uint32_t)-1);
+            if (!has_char) {
+                if (cell_w == 2) col++;
+                continue;
+            }
+
+            int selected = is_cell_selected(abs_line, col, s_line, s_col, e_line, e_col);
+            double cr, cg, cb, cbg_r, cbg_g, cbg_b;
+            int has_bg = 0;
+            get_cell_colors(cell, default_fg_r, default_fg_g, default_fg_b, bg_r, bg_g, bg_b,
+                            &cr, &cg, &cb, &cbg_r, &cbg_g, &cbg_b, &has_bg);
+
+            double fg_r, fg_g, fg_b;
+            if (selected) {
+                fg_r = bg_r; fg_g = bg_g; fg_b = bg_b;
+            } else {
+                double e_bg_r = has_bg ? cbg_r : bg_r;
+                double e_bg_g = has_bg ? cbg_g : bg_g;
+                double e_bg_b = has_bg ? cbg_b : bg_b;
+                double diff = (cr - e_bg_r) * (cr - e_bg_r) + (cg - e_bg_g) * (cg - e_bg_g) + (cb - e_bg_b) * (cb - e_bg_b);
+                if (diff < 0.05) {
+                    fg_r = default_fg_r; fg_g = default_fg_g; fg_b = default_fg_b;
                 } else {
-                    double e_bg_r = has_bg ? cbg_r : bg_r;
-                    double e_bg_g = has_bg ? cbg_g : bg_g;
-                    double e_bg_b = has_bg ? cbg_b : bg_b;
-                    if (((cr - e_bg_r)*(cr - e_bg_r) + (cg - e_bg_g)*(cg - e_bg_g) + (cb - e_bg_b)*(cb - e_bg_b)) < 0.05) {
-                        cairo_set_source_rgb(app.cr, default_fg_r, default_fg_g, default_fg_b);
-                    } else {
-                        cairo_set_source_rgb(app.cr, cr, cg, cb);
-                    }
+                    fg_r = cr; fg_g = cg; fg_b = cb;
                 }
+            }
+
+            uint32_t ch0 = cell->chars[0];
+            int is_cached_ascii = (ch0 >= 33 && ch0 <= 126 &&
+                                   (cell->chars[1] == 0 || cell->chars[1] == (uint32_t)-1) &&
+                                   app.ascii_glyph_valid[ch0]);
+
+            if (is_cached_ascii) {
+                if (glyph_count > 0 && (fg_r != cur_fg_r || fg_g != cur_fg_g || fg_b != cur_fg_b)) {
+                    cairo_set_source_rgb(app.cr, cur_fg_r, cur_fg_g, cur_fg_b);
+                    cairo_show_glyphs(app.cr, glyphs, glyph_count);
+                    glyph_count = 0;
+                }
+                cur_fg_r = fg_r; cur_fg_g = fg_g; cur_fg_b = fg_b;
+                glyphs[glyph_count].index = app.ascii_glyphs[ch0];
+                glyphs[glyph_count].x = (double)col * fw_unit;
+                glyphs[glyph_count].y = y + app.font_baseline;
+                glyph_count++;
+            } else {
+                if (glyph_count > 0) {
+                    cairo_set_source_rgb(app.cr, cur_fg_r, cur_fg_g, cur_fg_b);
+                    cairo_show_glyphs(app.cr, glyphs, glyph_count);
+                    glyph_count = 0;
+                }
+                char utf8[16] = {0};
+                int len = get_cell_str(cell, utf8);
+                double x = (double)col * fw_unit;
+                double cell_fw = fw_unit * (double)cell_w;
+                cairo_set_source_rgb(app.cr, fg_r, fg_g, fg_b);
                 pango_layout_set_text(app.pango_layout, utf8, len);
                 if ((unsigned char)utf8[0] >= 0x80) {
                     int pw = 0, ph = 0;
                     pango_layout_get_pixel_size(app.pango_layout, &pw, &ph);
-                    if (pw > (int)fw || ph > (int)fh) {
+                    if (pw > (int)cell_fw || ph > (int)fh_unit) {
                         cairo_save(app.cr);
-                        cairo_rectangle(app.cr, x, y, fw, fh);
+                        cairo_rectangle(app.cr, x, y, cell_fw, fh_unit);
                         cairo_clip(app.cr);
                         cairo_move_to(app.cr, x, y);
                         pango_cairo_show_layout(app.cr, app.pango_layout);
@@ -957,19 +1127,59 @@ static void render(void) {
                 }
             }
 
-            if (is_underline) {
-                if (selected) cairo_set_source_rgb(app.cr, bg_r, bg_g, bg_b);
-                else cairo_set_source_rgb(app.cr, cr, cg, cb);
-                cairo_set_line_width(app.cr, 1.2);
-                cairo_move_to(app.cr, x, y + fh - 1.0);
-                cairo_line_to(app.cr, x + fw, y + fh - 1.0);
-                cairo_stroke(app.cr);
-            }
-
             if (cell_w == 2) col++;
         }
+
+        if (glyph_count > 0) {
+            cairo_set_source_rgb(app.cr, cur_fg_r, cur_fg_g, cur_fg_b);
+            cairo_show_glyphs(app.cr, glyphs, glyph_count);
+        }
+
+        if (row_has_underline) {
+            int ul_start = -1, ul_cols = 0;
+            double ul_r = 0.0, ul_g = 0.0, ul_b = 0.0;
+            cairo_set_line_width(app.cr, 1.2);
+            for (int col = 0; col < app.cols; col++) {
+                const VTermScreenCell *cell = &row_cells[col];
+                int cell_w = get_cell_width(cell);
+                if (cell->attrs.underline != 0) {
+                    int selected = is_cell_selected(abs_line, col, s_line, s_col, e_line, e_col);
+                    double cr, cg, cb, cbg_r, cbg_g, cbg_b;
+                    int has_bg = 0;
+                    get_cell_colors(cell, default_fg_r, default_fg_g, default_fg_b, bg_r, bg_g, bg_b,
+                                    &cr, &cg, &cb, &cbg_r, &cbg_g, &cbg_b, &has_bg);
+                    double er = selected ? bg_r : cr;
+                    double eg = selected ? bg_g : cg;
+                    double eb = selected ? bg_b : cb;
+                    if (ul_start >= 0 && er == ul_r && eg == ul_g && eb == ul_b) {
+                        ul_cols += cell_w;
+                    } else {
+                        if (ul_start >= 0) {
+                            cairo_set_source_rgb(app.cr, ul_r, ul_g, ul_b);
+                            cairo_move_to(app.cr, (double)ul_start * fw_unit, y + fh_unit - 1.0);
+                            cairo_line_to(app.cr, (double)(ul_start + ul_cols) * fw_unit, y + fh_unit - 1.0);
+                            cairo_stroke(app.cr);
+                        }
+                        ul_start = col; ul_cols = cell_w;
+                        ul_r = er; ul_g = eg; ul_b = eb;
+                    }
+                } else if (ul_start >= 0) {
+                    cairo_set_source_rgb(app.cr, ul_r, ul_g, ul_b);
+                    cairo_move_to(app.cr, (double)ul_start * fw_unit, y + fh_unit - 1.0);
+                    cairo_line_to(app.cr, (double)(ul_start + ul_cols) * fw_unit, y + fh_unit - 1.0);
+                    cairo_stroke(app.cr);
+                    ul_start = -1;
+                }
+                if (cell_w == 2) col++;
+            }
+            if (ul_start >= 0) {
+                cairo_set_source_rgb(app.cr, ul_r, ul_g, ul_b);
+                cairo_move_to(app.cr, (double)ul_start * fw_unit, y + fh_unit - 1.0);
+                cairo_line_to(app.cr, (double)(ul_start + ul_cols) * fw_unit, y + fh_unit - 1.0);
+                cairo_stroke(app.cr);
+            }
+        }
     }
-    free(sb_row);
 
     if (app.scrollback_offset == 0) {
         VTermPos cursor_pos;
@@ -978,28 +1188,34 @@ static void render(void) {
             VTermScreenCell cursor_cell;
             vterm_screen_get_cell(app.vtscreen, cursor_pos, &cursor_cell);
 
-            double cursor_x = (double)(cursor_pos.col * app.font_width);
-            double cursor_y = (double)(cursor_pos.row * app.font_height);
-            double fw = (double)app.font_width;
-            double fh = (double)app.font_height;
+            double cursor_x = (double)cursor_pos.col * fw_unit;
+            double cursor_y = (double)cursor_pos.row * fh_unit;
 
             cairo_set_source_rgb(app.cr, app.palette[1][0], app.palette[1][1], app.palette[1][2]);
             if (app.cursor_shape == 2) {
-                cairo_rectangle(app.cr, cursor_x, cursor_y, 2.0, fh);
+                cairo_rectangle(app.cr, cursor_x, cursor_y, 2.0, fh_unit);
                 cairo_fill(app.cr);
             } else if (app.cursor_shape == 1) {
-                cairo_rectangle(app.cr, cursor_x, cursor_y + fh - 3.0, fw, 3.0);
+                cairo_rectangle(app.cr, cursor_x, cursor_y + fh_unit - 3.0, fw_unit, 3.0);
                 cairo_fill(app.cr);
             } else {
-                cairo_rectangle(app.cr, cursor_x, cursor_y, fw, fh);
+                cairo_rectangle(app.cr, cursor_x, cursor_y, fw_unit, fh_unit);
                 cairo_fill(app.cr);
                 if (cursor_cell.chars[0] && cursor_cell.chars[0] != ' ' && cursor_cell.chars[0] != (uint32_t)-1) {
-                    char ch_buf[16] = {0};
-                    int ch_len = get_cell_str(&cursor_cell, ch_buf);
                     cairo_set_source_rgb(app.cr, bg_r, bg_g, bg_b);
-                    cairo_move_to(app.cr, cursor_x, cursor_y);
-                    pango_layout_set_text(app.pango_layout, ch_buf, ch_len);
-                    pango_cairo_show_layout(app.cr, app.pango_layout);
+                    uint32_t ch0 = cursor_cell.chars[0];
+                    if (ch0 >= 33 && ch0 <= 126 &&
+                        (cursor_cell.chars[1] == 0 || cursor_cell.chars[1] == (uint32_t)-1) &&
+                        app.ascii_glyph_valid[ch0]) {
+                        cairo_glyph_t cg_one = { app.ascii_glyphs[ch0], cursor_x, cursor_y + app.font_baseline };
+                        cairo_show_glyphs(app.cr, &cg_one, 1);
+                    } else {
+                        char ch_buf[16] = {0};
+                        int ch_len = get_cell_str(&cursor_cell, ch_buf);
+                        cairo_move_to(app.cr, cursor_x, cursor_y);
+                        pango_layout_set_text(app.pango_layout, ch_buf, ch_len);
+                        pango_cairo_show_layout(app.cr, app.pango_layout);
+                    }
                 }
             }
         }
@@ -1031,7 +1247,7 @@ static void render(void) {
     }
 
     wl_surface_attach(app.surface, app.buffer, 0, 0);
-    wl_surface_damage(app.surface, 0, 0, app.width, app.height);
+    wl_surface_damage_buffer(app.surface, 0, 0, app.buf_width, app.buf_height);
     if (!app.frame_callback) {
         app.frame_callback = wl_surface_frame(app.surface);
         wl_callback_add_listener(app.frame_callback, &frame_listener, NULL);
@@ -1177,7 +1393,7 @@ static void change_font_size(int delta) {
     snprintf(new_font, sizeof(new_font), "%s %d", app.font_family, app.font_size);
     free(app.font_name);
     app.font_name = strdup(new_font);
-    create_buffer();
+    update_font();
     int pr = get_padding_right();
     int calc_cols = (app.width - app.padding_x - pr) / (app.font_width > 0 ? app.font_width : 8);
     int calc_rows = (app.height - (app.padding_y * 2)) / (app.font_height > 0 ? app.font_height : 16);
@@ -1185,28 +1401,14 @@ static void change_font_size(int delta) {
     app.rows = calc_rows < MIN_VTERM_ROWS ? MIN_VTERM_ROWS : calc_rows;
     if (app.vterm) vterm_set_size(app.vterm, app.rows, app.cols);
     resize_pty();
-    render();
+    app.needs_render = 1;
+    if (!app.frame_callback) render();
 }
 
 static void xdg_surface_handle_configure(void *data, struct xdg_surface *xdg_surface, uint32_t serial) {
     xdg_surface_ack_configure(xdg_surface, serial);
     app.configured = 1;
-    if (!app.buffer || app.buf_width != app.width || app.buf_height != app.height) {
-        create_buffer();
-        int pr = get_padding_right();
-        int calc_cols = (app.width - app.padding_x - pr) / (app.font_width > 0 ? app.font_width : 8);
-        int calc_rows = (app.height - (app.padding_y * 2)) / (app.font_height > 0 ? app.font_height : 16);
-        int new_cols = calc_cols < MIN_VTERM_COLS ? MIN_VTERM_COLS : calc_cols;
-        int new_rows = calc_rows < MIN_VTERM_ROWS ? MIN_VTERM_ROWS : calc_rows;
-        if (new_cols != app.cols || new_rows != app.rows) {
-            app.cols = new_cols;
-            app.rows = new_rows;
-            if (app.vterm) vterm_set_size(app.vterm, app.rows, app.cols);
-            resize_pty();
-        }
-    }
     app.needs_render = 1;
-    render();
 }
 
 static const struct xdg_surface_listener xdg_surface_listener = {
@@ -1965,11 +2167,6 @@ int main(int argc, char *argv[]) {
         }
         if (!running) break;
 
-        if (wl_display_flush(app.display) < 0 && errno != EAGAIN) {
-            wl_display_cancel_read(app.display);
-            break;
-        }
-
         if (app.held_keycode != 0) {
             long long now = get_time_ms();
             if (now >= app.next_repeat_time_ms) {
@@ -2006,6 +2203,11 @@ int main(int argc, char *argv[]) {
             render();
         }
 
+        if (wl_display_flush(app.display) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(app.display);
+            break;
+        }
+
         FD_ZERO(&fds);
         FD_SET(wl_fd, &fds);
         FD_SET(app.pty_master, &fds);
@@ -2016,7 +2218,8 @@ int main(int argc, char *argv[]) {
         if (app.inotify_fd >= 0 && app.inotify_fd > max_fd) max_fd = app.inotify_fd;
 
         struct timeval tv = { .tv_sec = 0, .tv_usec = 10000 };
-        int ret = select(max_fd + 1, &fds, NULL, NULL, &tv);
+        struct timeval *tv_ptr = (app.held_keycode != 0 || app.sel_dragging) ? &tv : NULL;
+        int ret = select(max_fd + 1, &fds, NULL, NULL, tv_ptr);
         if (ret < 0) {
             wl_display_cancel_read(app.display);
             if (errno == EINTR) continue;
@@ -2038,10 +2241,16 @@ int main(int argc, char *argv[]) {
                     struct inotify_event *event = (struct inotify_event *)ptr;
                     if (event->len > 0 && strcmp(event->name, "config.json") == 0) {
                         load_config();
-                        create_buffer();
+                        update_font();
+                        int pr2 = get_padding_right();
+                        int c_cols = (app.width - app.padding_x - pr2) / (app.font_width > 0 ? app.font_width : 8);
+                        int c_rows = (app.height - (app.padding_y * 2)) / (app.font_height > 0 ? app.font_height : 16);
+                        app.cols = c_cols < MIN_VTERM_COLS ? MIN_VTERM_COLS : c_cols;
+                        app.rows = c_rows < MIN_VTERM_ROWS ? MIN_VTERM_ROWS : c_rows;
+                        if (app.vterm) vterm_set_size(app.vterm, app.rows, app.cols);
                         resize_pty();
                         app.needs_render = 1;
-                        render();
+                        if (!app.frame_callback) render();
                     }
                     ptr += sizeof(struct inotify_event) + event->len;
                 }
@@ -2074,7 +2283,15 @@ int main(int argc, char *argv[]) {
 
     clear_full_history();
     free(app.sb_lines);
+    free(app.render_row_cells);
+    free(app.render_glyphs);
     free(app.clipboard_text);
+    if (app.frame_callback) wl_callback_destroy(app.frame_callback);
+    cleanup_buffer();
+    cleanup_shm();
+    if (app.scaled_font) cairo_scaled_font_destroy(app.scaled_font);
+    if (app.pango_layout) g_object_unref(app.pango_layout);
+    if (app.font_desc) pango_font_description_free(app.font_desc);
     if (app.data_source) wl_data_source_destroy(app.data_source);
     vterm_free(app.vterm);
     wl_display_disconnect(app.display);

@@ -1771,7 +1771,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
             return;
         }
 
-        if (ctrl && !alt && !shift && (sym == XKB_KEY_i || sym == XKB_KEY_n) && !app.is_altscreen) {
+        if (ctrl && !alt && !shift && (sym == XKB_KEY_l || sym == XKB_KEY_L) && !app.is_altscreen) {
             clear_full_history();
             pty_write("\x0c", 1);
             return;

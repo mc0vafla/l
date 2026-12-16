@@ -9,4 +9,3 @@ cairo
 pango
 libvterm
 jsmn (header-only)
-```

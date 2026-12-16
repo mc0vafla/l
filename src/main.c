@@ -6,6 +6,7 @@
 #include <locale.h>
 #include <pty.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +55,8 @@ static inline void trim_heap_memory(void) {
 
 #define SCROLLBAR_WIDTH      6
 #define MAX_SCROLLBACK       50000
+#define SB_INIT_CAP          256
+#define UNICODE_GLYPH_CACHE  512
 
 #define KEY_NEW_TAB          'c'
 #define KEY_NEXT_TAB         'n'
@@ -65,17 +68,25 @@ static inline void trim_heap_memory(void) {
 
 typedef struct {
     xkb_keysym_t sym;
-    int need_ctrl;
-    int need_shift;
-    int need_alt;
-    char actions[MAX_ACTIONS_PER_BIND][256];
-    int actions_count;
+    uint8_t need_ctrl;
+    uint8_t need_shift;
+    uint8_t need_alt;
+    uint8_t actions_count;
+    char **actions;
 } KeyBind;
 
 typedef struct {
-    int cols;
-    VTermScreenCell *cells;
+    uint32_t data_len;
+    uint32_t data_cap;
+    uint16_t cols;
+    uint8_t *data;
 } SbLine;
+
+typedef struct {
+    uint32_t codepoint;
+    unsigned long glyph_index;
+    uint8_t valid;
+} UnicodeGlyphEntry;
 
 typedef struct {
     int pty_master;
@@ -90,6 +101,7 @@ typedef struct {
     SbLine *sb_lines;
     int scrollback_cap;
     int scrollback_count;
+    int scrollback_head;
     int scrollback_offset;
 
     int mouse_reporting;
@@ -167,12 +179,16 @@ typedef struct {
     cairo_scaled_font_t *scaled_font;
     unsigned long ascii_glyphs[128];
     unsigned char ascii_glyph_valid[128];
+    UnicodeGlyphEntry unicode_glyphs[UNICODE_GLYPH_CACHE];
     double font_baseline;
 
     VTermScreenCell *render_row_cells;
     int render_row_cells_cap;
     cairo_glyph_t *render_glyphs;
     int render_glyphs_cap;
+
+    uint8_t *sb_encode_buf;
+    size_t sb_encode_cap;
 
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
@@ -191,8 +207,9 @@ typedef struct {
     char *shell;
     char *execute_cmd;
     double palette[16][3];
-    KeyBind binds[MAX_CUSTOM_BINDS];
+    KeyBind *binds;
     int binds_count;
+    int binds_cap;
 
     int configured;
     int needs_render;
@@ -288,6 +305,42 @@ static inline long long get_time_ms(void) {
 static void on_sigchld(int sig) {
     (void)sig;
     g_child_exited = 1;
+}
+
+static VTermScreenCell *ensure_row_cells(int cols) {
+    if (cols <= 0) return NULL;
+    if (app.render_row_cells_cap < cols) {
+        VTermScreenCell *tmp = realloc(app.render_row_cells, sizeof(VTermScreenCell) * (size_t)cols);
+        if (!tmp) return NULL;
+        app.render_row_cells = tmp;
+        app.render_row_cells_cap = cols;
+    }
+    return app.render_row_cells;
+}
+
+static int ensure_sb_encode_buf(size_t needed) {
+    if (needed <= app.sb_encode_cap) return 1;
+    size_t new_cap = app.sb_encode_cap ? app.sb_encode_cap : 1024;
+    while (new_cap < needed) new_cap *= 2;
+    uint8_t *tmp = realloc(app.sb_encode_buf, new_cap);
+    if (!tmp) return 0;
+    app.sb_encode_buf = tmp;
+    app.sb_encode_cap = new_cap;
+    return 1;
+}
+
+static void free_binds(void) {
+    if (!app.binds) return;
+    for (int i = 0; i < app.binds_count; i++) {
+        for (int a = 0; a < app.binds[i].actions_count; a++) {
+            free(app.binds[i].actions[a]);
+        }
+        free(app.binds[i].actions);
+    }
+    free(app.binds);
+    app.binds = NULL;
+    app.binds_count = 0;
+    app.binds_cap = 0;
 }
 
 static void pty_write_fd(int fd, const char *data, size_t len) {
@@ -417,7 +470,12 @@ static inline int get_cell_width(const VTermScreenCell *cell) {
     return (cell->width == 2) ? 2 : 1;
 }
 
-static void get_scrollback_line(const Pane *p, int line_idx, VTermScreenCell *cells_out, int out_cols) {
+static inline SbLine *sb_line_at(const Pane *p, int logical_idx) {
+    int phys = (p->scrollback_head + logical_idx) % p->scrollback_cap;
+    return &p->sb_lines[phys];
+}
+
+static void decode_scrollback_line(const SbLine *line, VTermScreenCell *cells_out, int out_cols) {
     for (int c = 0; c < out_cols; c++) {
         memset(&cells_out[c], 0, sizeof(VTermScreenCell));
         cells_out[c].chars[0] = ' ';
@@ -425,11 +483,117 @@ static void get_scrollback_line(const Pane *p, int line_idx, VTermScreenCell *ce
         cells_out[c].fg.type = VTERM_COLOR_DEFAULT_FG;
         cells_out[c].bg.type = VTERM_COLOR_DEFAULT_BG;
     }
-    if (!p || line_idx < 0 || line_idx >= p->scrollback_count || !p->sb_lines) return;
-    SbLine *line = &p->sb_lines[line_idx];
-    if (!line->cells) return;
-    int copy_cols = line->cols < out_cols ? line->cols : out_cols;
-    memcpy(cells_out, line->cells, (size_t)copy_cols * sizeof(VTermScreenCell));
+    if (!line || !line->data || line->data_len == 0) return;
+
+    VTermScreenCell cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.width = 1;
+    cur.fg.type = VTERM_COLOR_DEFAULT_FG;
+    cur.bg.type = VTERM_COLOR_DEFAULT_BG;
+
+    uint32_t pos = 0;
+    int col = 0;
+    const uint8_t *d = line->data;
+    uint32_t dlen = line->data_len;
+
+    while (pos < dlen && col < out_cols) {
+        uint8_t b = d[pos++];
+        if (b == 0x01) {
+            if (pos >= dlen) break;
+            uint8_t flags = d[pos++];
+            cur.attrs.reverse   = (flags & 0x01) ? 1 : 0;
+            cur.attrs.underline = (flags & 0x02) ? 1 : 0;
+            cur.attrs.strike    = (flags & 0x04) ? 1 : 0;
+            uint8_t fg_t = (flags >> 3) & 0x03;
+            uint8_t bg_t = (flags >> 5) & 0x03;
+            if (fg_t == 0) {
+                cur.fg.type = VTERM_COLOR_DEFAULT_FG;
+            } else if (fg_t == 1) {
+                if (pos >= dlen) break;
+                cur.fg.type = VTERM_COLOR_INDEXED;
+                cur.fg.indexed.idx = d[pos++];
+            } else if (fg_t == 2) {
+                if (pos + 3 > dlen) break;
+                cur.fg.type = VTERM_COLOR_RGB;
+                cur.fg.rgb.red   = d[pos++];
+                cur.fg.rgb.green = d[pos++];
+                cur.fg.rgb.blue  = d[pos++];
+            }
+            if (bg_t == 0) {
+                cur.bg.type = VTERM_COLOR_DEFAULT_BG;
+            } else if (bg_t == 1) {
+                if (pos >= dlen) break;
+                cur.bg.type = VTERM_COLOR_INDEXED;
+                cur.bg.indexed.idx = d[pos++];
+            } else if (bg_t == 2) {
+                if (pos + 3 > dlen) break;
+                cur.bg.type = VTERM_COLOR_RGB;
+                cur.bg.rgb.red   = d[pos++];
+                cur.bg.rgb.green = d[pos++];
+                cur.bg.rgb.blue  = d[pos++];
+            }
+        } else if (b == 0x02) {
+            if (pos >= dlen) break;
+            uint8_t cnt = d[pos++];
+            for (uint8_t k = 0; k < cnt && col < out_cols; k++, col++) {
+                cells_out[col] = cur;
+                cells_out[col].chars[0] = ' ';
+                cells_out[col].width = 1;
+            }
+        } else if (b == 0x03) {
+            if (pos >= dlen) break;
+            uint8_t meta = d[pos++];
+            if (meta & 0x20) {
+                cells_out[col] = cur;
+                cells_out[col].chars[0] = (uint32_t)-1;
+                cells_out[col].width = 1;
+                col++;
+            } else {
+                int w = (meta & 0x01) ? 2 : 1;
+                int nchars = (meta >> 1) & 0x0F;
+                if (nchars > VTERM_MAX_CHARS_PER_CELL) nchars = VTERM_MAX_CHARS_PER_CELL;
+                cells_out[col] = cur;
+                cells_out[col].width = (char)w;
+                for (int ci = 0; ci < nchars; ci++) {
+                    if (pos + 4 > dlen) break;
+                    uint32_t cp;
+                    memcpy(&cp, d + pos, 4);
+                    pos += 4;
+                    cells_out[col].chars[ci] = cp;
+                }
+                col++;
+            }
+        } else if (b >= 0x20 && b <= 0x7E) {
+            cells_out[col] = cur;
+            cells_out[col].chars[0] = b;
+            cells_out[col].width = 1;
+            col++;
+        } else if (b >= 0xC2) {
+            uint32_t cp = ' ';
+            if ((b & 0xE0) == 0xC0 && pos < dlen) {
+                cp = ((uint32_t)(b & 0x1F) << 6) | (d[pos++] & 0x3F);
+            } else if ((b & 0xF0) == 0xE0 && pos + 1 < dlen) {
+                cp = ((uint32_t)(b & 0x0F) << 12) | ((uint32_t)(d[pos] & 0x3F) << 6) | (d[pos + 1] & 0x3F);
+                pos += 2;
+            } else if ((b & 0xF8) == 0xF0 && pos + 2 < dlen) {
+                cp = ((uint32_t)(b & 0x07) << 18) | ((uint32_t)(d[pos] & 0x3F) << 12) |
+                     ((uint32_t)(d[pos + 1] & 0x3F) << 6) | (d[pos + 2] & 0x3F);
+                pos += 3;
+            }
+            cells_out[col] = cur;
+            cells_out[col].chars[0] = cp;
+            cells_out[col].width = 1;
+            col++;
+        }
+    }
+}
+
+static void get_scrollback_line(const Pane *p, int line_idx, VTermScreenCell *cells_out, int out_cols) {
+    if (!p || line_idx < 0 || line_idx >= p->scrollback_count || !p->sb_lines) {
+        decode_scrollback_line(NULL, cells_out, out_cols);
+        return;
+    }
+    decode_scrollback_line(sb_line_at(p, line_idx), cells_out, out_cols);
 }
 
 static void get_abs_line_cells(const Pane *p, int abs_line, VTermScreenCell *cells_out, int out_cols) {
@@ -465,14 +629,8 @@ static int pango_x_to_col(const Pane *p, int target_row, double mouse_x_rel) {
 
     int fw = app.font_width > 0 ? app.font_width : 8;
     int abs_line = p->scrollback_count + (target_row - p->scrollback_offset);
-    VTermScreenCell stack_cells[512];
-    VTermScreenCell *heap_cells = NULL;
-    VTermScreenCell *row_cells = stack_cells;
-    if (p->cols > 512) {
-        heap_cells = malloc(sizeof(VTermScreenCell) * (size_t)p->cols);
-        if (!heap_cells) return 0;
-        row_cells = heap_cells;
-    }
+    VTermScreenCell *row_cells = ensure_row_cells(p->cols);
+    if (!row_cells) return 0;
     get_abs_line_cells(p, abs_line, row_cells, p->cols);
 
     double current_x = 0;
@@ -480,14 +638,12 @@ static int pango_x_to_col(const Pane *p, int target_row, double mouse_x_rel) {
         int cell_w = get_cell_width(&row_cells[c]);
         double next_x = current_x + (double)(fw * cell_w);
         if (mouse_x_rel >= current_x && mouse_x_rel < next_x) {
-            free(heap_cells);
             return c;
         }
         current_x = next_x;
         if (cell_w == 2) c++;
         if (current_x > p->pw) break;
     }
-    free(heap_cells);
     return p->cols - 1;
 }
 
@@ -588,12 +744,12 @@ static void copy_selection_to_clipboard(const Pane *p, uint32_t serial) {
     if (e_line < s_line) return;
 
     int num_lines = e_line - s_line + 1;
-    size_t cap = (size_t)num_lines * (size_t)(p->cols + 4) * 4 + 64;
+    size_t cap = (size_t)num_lines * (size_t)(p->cols + 2) + 64;
     char *out = malloc(cap);
     if (!out) return;
     size_t out_len = 0;
 
-    VTermScreenCell *row_cells = malloc(sizeof(VTermScreenCell) * (size_t)p->cols);
+    VTermScreenCell *row_cells = ensure_row_cells(p->cols);
     if (!row_cells) {
         free(out);
         return;
@@ -610,7 +766,7 @@ static void copy_selection_to_clipboard(const Pane *p, uint32_t serial) {
         size_t line_start = out_len;
         for (int c = c_start; c <= c_end; c++) {
             if (row_cells[c].chars[0] == (uint32_t)-1) continue;
-            char utf8[16] = {0};
+            char utf8[32] = {0};
             int len = get_cell_str(&row_cells[c], utf8);
             if (out_len + (size_t)len + 4 >= cap) {
                 cap *= 2;
@@ -633,12 +789,12 @@ static void copy_selection_to_clipboard(const Pane *p, uint32_t serial) {
     }
 
     out[out_len] = '\0';
-    free(row_cells);
 
     if (out_len > 0) {
         copy_to_clipboard(out, serial);
     }
     free(out);
+    trim_heap_memory();
 }
 
 static inline int jsmntyeq(const char *json, const jsmntok_t *tok, const char *s) {
@@ -689,24 +845,41 @@ static void strip_json_comments(char *buf) {
     }
 }
 
-static void clear_pane_history(Pane *p) {
-    if (!p) return;
-    if (p->sb_lines) {
-        for (int i = 0; i < p->scrollback_count; i++) {
-            free(p->sb_lines[i].cells);
-        }
-        free(p->sb_lines);
-        p->sb_lines = NULL;
+static void free_pane_scrollback(Pane *p) {
+    if (!p || !p->sb_lines) return;
+    for (int i = 0; i < p->scrollback_cap; i++) {
+        free(p->sb_lines[i].data);
     }
+    free(p->sb_lines);
+    p->sb_lines = NULL;
     p->scrollback_cap = 0;
     p->scrollback_count = 0;
+    p->scrollback_head = 0;
     p->scrollback_offset = 0;
+}
+
+static void clear_pane_history(Pane *p) {
+    if (!p) return;
+    free_pane_scrollback(p);
     p->sel_active = 0;
     p->sel_dragging = 0;
     if (app.sel_pane == p) app.sel_pane = NULL;
     if (p->vtscreen) vterm_screen_reset(p->vtscreen, 1);
     trim_heap_memory();
     app.needs_render = 1;
+}
+
+static void add_keybind(KeyBind *kb) {
+    if (app.binds_count >= MAX_CUSTOM_BINDS) return;
+    if (app.binds_count >= app.binds_cap) {
+        int new_cap = app.binds_cap == 0 ? 8 : app.binds_cap * 2;
+        if (new_cap > MAX_CUSTOM_BINDS) new_cap = MAX_CUSTOM_BINDS;
+        KeyBind *tmp = realloc(app.binds, (size_t)new_cap * sizeof(KeyBind));
+        if (!tmp) return;
+        app.binds = tmp;
+        app.binds_cap = new_cap;
+    }
+    app.binds[app.binds_count++] = *kb;
 }
 
 static void load_config(void) {
@@ -717,6 +890,7 @@ static void load_config(void) {
     free(app.font_family);
     free(app.font_name);
     free(app.shell);
+    free_binds();
 
     app.font_family = strdup(DEFAULT_FONT_NAME);
     app.font_size = DEFAULT_FONT_SIZE;
@@ -725,7 +899,6 @@ static void load_config(void) {
     app.padding_x = 6;
     app.padding_y = 6;
     app.shell = strdup("fish");
-    app.binds_count = 0;
     memcpy(app.palette, default_palette, sizeof(default_palette));
 
     FILE *f = fopen(path, "r");
@@ -750,6 +923,13 @@ static void load_config(void) {
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);
+    if (len <= 0) {
+        fclose(f);
+        char full_font[128];
+        snprintf(full_font, sizeof(full_font), "%s %d", app.font_family, app.font_size);
+        app.font_name = strdup(full_font);
+        return;
+    }
     char *buf = malloc((size_t)len + 1);
     if (!buf) {
         fclose(f);
@@ -758,15 +938,15 @@ static void load_config(void) {
         app.font_name = strdup(full_font);
         return;
     }
-    fread(buf, 1, (size_t)len, f);
-    buf[len] = '\0';
+    size_t nread = fread(buf, 1, (size_t)len, f);
+    buf[nread] = '\0';
     fclose(f);
 
     strip_json_comments(buf);
     jsmn_parser p;
     jsmntok_t t[1024];
     jsmn_init(&p);
-    int r = jsmn_parse(&p, buf, (size_t)len, t, sizeof(t) / sizeof(t[0]));
+    int r = jsmn_parse(&p, buf, nread, t, sizeof(t) / sizeof(t[0]));
 
     if (r > 0 && t[0].type == JSMN_OBJECT) {
         for (int i = 1; i < r; i++) {
@@ -808,29 +988,30 @@ static void load_config(void) {
                         char *k_str = NULL;
                         char *m_str = NULL;
                         KeyBind kb = {0};
+                        char *tmp_actions[MAX_ACTIONS_PER_BIND];
+                        int tmp_count = 0;
+
                         for (int o = 0; o < obj_size; o++) {
                             if (idx >= r) break;
                             if (jsmntyeq(buf, &t[idx], "key") && idx + 1 < r) {
+                                free(k_str);
                                 k_str = strndup(buf + t[idx+1].start, (size_t)(t[idx+1].end - t[idx+1].start));
                                 idx += 2;
                             } else if (jsmntyeq(buf, &t[idx], "mods") && idx + 1 < r) {
+                                free(m_str);
                                 m_str = strndup(buf + t[idx+1].start, (size_t)(t[idx+1].end - t[idx+1].start));
                                 idx += 2;
                             } else if (jsmntyeq(buf, &t[idx], "action") && idx + 1 < r) {
-                                if (t[idx+1].type == JSMN_STRING && kb.actions_count < MAX_ACTIONS_PER_BIND) {
-                                    char *act = strndup(buf + t[idx+1].start, (size_t)(t[idx+1].end - t[idx+1].start));
-                                    snprintf(kb.actions[kb.actions_count++], sizeof(kb.actions[0]), "%s", act);
-                                    free(act);
+                                if (t[idx+1].type == JSMN_STRING && tmp_count < MAX_ACTIONS_PER_BIND) {
+                                    tmp_actions[tmp_count++] = strndup(buf + t[idx+1].start, (size_t)(t[idx+1].end - t[idx+1].start));
                                 }
                                 idx += 2;
                             } else if (jsmntyeq(buf, &t[idx], "actions") && idx + 1 < r && t[idx+1].type == JSMN_ARRAY) {
                                 int acts_count = t[idx+1].size;
                                 idx += 2;
                                 for (int a = 0; a < acts_count; a++) {
-                                    if (idx < r && t[idx].type == JSMN_STRING && kb.actions_count < MAX_ACTIONS_PER_BIND) {
-                                        char *act = strndup(buf + t[idx].start, (size_t)(t[idx].end - t[idx].start));
-                                        snprintf(kb.actions[kb.actions_count++], sizeof(kb.actions[0]), "%s", act);
-                                        free(act);
+                                    if (idx < r && t[idx].type == JSMN_STRING && tmp_count < MAX_ACTIONS_PER_BIND) {
+                                        tmp_actions[tmp_count++] = strndup(buf + t[idx].start, (size_t)(t[idx].end - t[idx].start));
                                     }
                                     idx++;
                                 }
@@ -838,14 +1019,23 @@ static void load_config(void) {
                                 idx += 2;
                             }
                         }
-                        if (k_str && kb.actions_count > 0) {
+                        if (k_str && tmp_count > 0) {
                             kb.sym = xkb_keysym_from_name(k_str, XKB_KEYSYM_NO_FLAGS);
                             if (m_str) {
                                 if (strstr(m_str, "ctrl")) kb.need_ctrl = 1;
                                 if (strstr(m_str, "shift")) kb.need_shift = 1;
                                 if (strstr(m_str, "alt")) kb.need_alt = 1;
                             }
-                            app.binds[app.binds_count++] = kb;
+                            kb.actions = malloc((size_t)tmp_count * sizeof(char *));
+                            if (kb.actions) {
+                                memcpy(kb.actions, tmp_actions, (size_t)tmp_count * sizeof(char *));
+                                kb.actions_count = (uint8_t)tmp_count;
+                                add_keybind(&kb);
+                            } else {
+                                for (int a = 0; a < tmp_count; a++) free(tmp_actions[a]);
+                            }
+                        } else {
+                            for (int a = 0; a < tmp_count; a++) free(tmp_actions[a]);
                         }
                         free(k_str);
                         free(m_str);
@@ -861,6 +1051,7 @@ static void load_config(void) {
     snprintf(full_font, sizeof(full_font), "%s %d", app.font_family, app.font_size);
     app.font_name = strdup(full_font);
     free(buf);
+    trim_heap_memory();
 }
 
 static int term_damage(VTermRect rect, void *user) {
@@ -901,30 +1092,37 @@ static int term_settermprop(VTermProp prop, VTermValue *val, void *user) {
     return 0;
 }
 
+static inline uint8_t norm_fg_type(const VTermColor *c) {
+    if (c->type == VTERM_COLOR_INDEXED) return 1;
+    if (c->type == VTERM_COLOR_RGB) return 2;
+    return 0;
+}
+
+static inline uint8_t norm_bg_type(const VTermColor *c) {
+    if (VTERM_COLOR_IS_DEFAULT_BG(c)) return 0;
+    if (c->type == VTERM_COLOR_INDEXED) return 1;
+    if (c->type == VTERM_COLOR_RGB) return 2;
+    return 0;
+}
+
+static inline int same_cell_style(const VTermScreenCell *a, const VTermScreenCell *b) {
+    if (a->attrs.reverse != b->attrs.reverse ||
+        a->attrs.underline != b->attrs.underline ||
+        a->attrs.strike != b->attrs.strike) return 0;
+    uint8_t afg = norm_fg_type(&a->fg), bfg = norm_fg_type(&b->fg);
+    if (afg != bfg) return 0;
+    if (afg == 1 && a->fg.indexed.idx != b->fg.indexed.idx) return 0;
+    if (afg == 2 && (a->fg.rgb.red != b->fg.rgb.red || a->fg.rgb.green != b->fg.rgb.green || a->fg.rgb.blue != b->fg.rgb.blue)) return 0;
+    uint8_t abg = norm_bg_type(&a->bg), bbg = norm_bg_type(&b->bg);
+    if (abg != bbg) return 0;
+    if (abg == 1 && a->bg.indexed.idx != b->bg.indexed.idx) return 0;
+    if (abg == 2 && (a->bg.rgb.red != b->bg.rgb.red || a->bg.rgb.green != b->bg.rgb.green || a->bg.rgb.blue != b->bg.rgb.blue)) return 0;
+    return 1;
+}
+
 static int term_sb_pushline(int cols, const VTermScreenCell *cells, void *user) {
     Pane *p = (Pane *)user;
     if (!p || cols <= 0 || !cells) return 0;
-
-    if (p->scrollback_count >= MAX_SCROLLBACK) {
-        free(p->sb_lines[0].cells);
-        memmove(&p->sb_lines[0], &p->sb_lines[1], (size_t)(p->scrollback_count - 1) * sizeof(SbLine));
-        p->scrollback_count--;
-        if (p->sel_active) {
-            p->sel_start_line--;
-            p->sel_end_line--;
-            if (p->sel_start_line < 0) p->sel_start_line = 0;
-            if (p->sel_end_line < 0) p->sel_end_line = 0;
-        }
-    }
-
-    if (p->scrollback_count >= p->scrollback_cap) {
-        int new_cap = p->scrollback_cap == 0 ? 1024 : p->scrollback_cap * 2;
-        if (new_cap > MAX_SCROLLBACK) new_cap = MAX_SCROLLBACK;
-        SbLine *new_lines = realloc(p->sb_lines, (size_t)new_cap * sizeof(SbLine));
-        if (!new_lines) return 0;
-        p->sb_lines = new_lines;
-        p->scrollback_cap = new_cap;
-    }
 
     int effective_cols = cols;
     while (effective_cols > 0) {
@@ -938,15 +1136,155 @@ static int term_sb_pushline(int cols, const VTermScreenCell *cells, void *user) 
             break;
         }
     }
-    VTermScreenCell *copy = NULL;
-    if (effective_cols > 0) {
-        copy = malloc((size_t)effective_cols * sizeof(VTermScreenCell));
-        if (!copy) return 0;
-        memcpy(copy, cells, (size_t)effective_cols * sizeof(VTermScreenCell));
+
+    size_t max_bytes = (size_t)effective_cols * (12 + 4 * VTERM_MAX_CHARS_PER_CELL) + 16;
+    if (!ensure_sb_encode_buf(max_bytes)) return 0;
+
+    uint8_t *eb = app.sb_encode_buf;
+    size_t epos = 0;
+
+    VTermScreenCell cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.fg.type = VTERM_COLOR_DEFAULT_FG;
+    cur.bg.type = VTERM_COLOR_DEFAULT_BG;
+
+    for (int c = 0; c < effective_cols; c++) {
+        const VTermScreenCell *cell = &cells[c];
+        if (cell->chars[0] == (uint32_t)-1) {
+            eb[epos++] = 0x03;
+            eb[epos++] = 0x20;
+            continue;
+        }
+
+        if (!same_cell_style(cell, &cur)) {
+            uint8_t fg_t = norm_fg_type(&cell->fg);
+            uint8_t bg_t = norm_bg_type(&cell->bg);
+            uint8_t flags = (cell->attrs.reverse ? 0x01 : 0) |
+                            (cell->attrs.underline ? 0x02 : 0) |
+                            (cell->attrs.strike ? 0x04 : 0) |
+                            (uint8_t)((fg_t & 0x03) << 3) |
+                            (uint8_t)((bg_t & 0x03) << 5);
+            eb[epos++] = 0x01;
+            eb[epos++] = flags;
+            if (fg_t == 1) {
+                eb[epos++] = cell->fg.indexed.idx;
+            } else if (fg_t == 2) {
+                eb[epos++] = cell->fg.rgb.red;
+                eb[epos++] = cell->fg.rgb.green;
+                eb[epos++] = cell->fg.rgb.blue;
+            }
+            if (bg_t == 1) {
+                eb[epos++] = cell->bg.indexed.idx;
+            } else if (bg_t == 2) {
+                eb[epos++] = cell->bg.rgb.red;
+                eb[epos++] = cell->bg.rgb.green;
+                eb[epos++] = cell->bg.rgb.blue;
+            }
+            cur = *cell;
+        }
+
+        uint32_t ch0 = cell->chars[0] ? cell->chars[0] : ' ';
+        int w = (cell->width == 2) ? 2 : 1;
+        int simple_char = (w == 1 && (cell->chars[1] == 0 || cell->chars[1] == (uint32_t)-1));
+
+        if (simple_char && ch0 == ' ') {
+            int run = 1;
+            while (c + run < effective_cols && run < 255) {
+                const VTermScreenCell *nc = &cells[c + run];
+                uint32_t nch = nc->chars[0] ? nc->chars[0] : ' ';
+                if (nch != ' ' || nc->width == 2 ||
+                    (nc->chars[1] != 0 && nc->chars[1] != (uint32_t)-1) ||
+                    !same_cell_style(nc, &cur)) {
+                    break;
+                }
+                run++;
+            }
+            if (run >= 3) {
+                eb[epos++] = 0x02;
+                eb[epos++] = (uint8_t)run;
+                c += run - 1;
+            } else {
+                eb[epos++] = ' ';
+            }
+        } else if (simple_char && ch0 >= 0x21 && ch0 <= 0x7E) {
+            eb[epos++] = (uint8_t)ch0;
+        } else if (simple_char && ch0 >= 0x80 && ch0 <= 0x10FFFF) {
+            epos += (size_t)ucs4_to_utf8(ch0, (char *)(eb + epos));
+        } else {
+            int nchars = 0;
+            while (nchars < VTERM_MAX_CHARS_PER_CELL && cell->chars[nchars] &&
+                   cell->chars[nchars] != (uint32_t)-1) {
+                nchars++;
+            }
+            if (nchars == 0) nchars = 1;
+            eb[epos++] = 0x03;
+            eb[epos++] = (uint8_t)((w == 2 ? 0x01 : 0) | ((nchars & 0x0F) << 1));
+            for (int ci = 0; ci < nchars; ci++) {
+                uint32_t cp = cell->chars[ci] ? cell->chars[ci] : ' ';
+                memcpy(eb + epos, &cp, 4);
+                epos += 4;
+            }
+        }
     }
-    p->sb_lines[p->scrollback_count].cols = effective_cols;
-    p->sb_lines[p->scrollback_count].cells = copy;
-    p->scrollback_count++;
+
+    SbLine *slot = NULL;
+    if (p->scrollback_count >= MAX_SCROLLBACK) {
+        slot = &p->sb_lines[p->scrollback_head];
+        p->scrollback_head = (p->scrollback_head + 1) % p->scrollback_cap;
+        if (p->sel_active) {
+            p->sel_start_line--;
+            p->sel_end_line--;
+            if (p->sel_start_line < 0) p->sel_start_line = 0;
+            if (p->sel_end_line < 0) p->sel_end_line = 0;
+        }
+    } else {
+        if (p->scrollback_count >= p->scrollback_cap) {
+            int old_cap = p->scrollback_cap;
+            int new_cap = old_cap == 0 ? SB_INIT_CAP : old_cap * 2;
+            if (new_cap > MAX_SCROLLBACK) new_cap = MAX_SCROLLBACK;
+            SbLine *new_lines = malloc((size_t)new_cap * sizeof(SbLine));
+            if (!new_lines) return 0;
+            if (p->sb_lines && p->scrollback_count > 0) {
+                int first_part = old_cap - p->scrollback_head;
+                if (first_part >= p->scrollback_count) {
+                    memcpy(new_lines, p->sb_lines + p->scrollback_head,
+                           (size_t)p->scrollback_count * sizeof(SbLine));
+                } else {
+                    memcpy(new_lines, p->sb_lines + p->scrollback_head,
+                           (size_t)first_part * sizeof(SbLine));
+                    memcpy(new_lines + first_part, p->sb_lines,
+                           (size_t)(p->scrollback_count - first_part) * sizeof(SbLine));
+                }
+            }
+            memset(new_lines + p->scrollback_count, 0,
+                   (size_t)(new_cap - p->scrollback_count) * sizeof(SbLine));
+            free(p->sb_lines);
+            p->sb_lines = new_lines;
+            p->scrollback_cap = new_cap;
+            p->scrollback_head = 0;
+        }
+        int phys = (p->scrollback_head + p->scrollback_count) % p->scrollback_cap;
+        slot = &p->sb_lines[phys];
+        p->scrollback_count++;
+    }
+
+    if (epos == 0) {
+        free(slot->data);
+        slot->data = NULL;
+        slot->data_cap = 0;
+        slot->data_len = 0;
+        slot->cols = 0;
+    } else {
+        if (!slot->data || slot->data_cap < epos || slot->data_cap > epos * 2 + 64) {
+            uint8_t *tmp = realloc(slot->data, epos);
+            if (!tmp) return 0;
+            slot->data = tmp;
+            slot->data_cap = (uint32_t)epos;
+        }
+        memcpy(slot->data, eb, epos);
+        slot->data_len = (uint32_t)epos;
+        slot->cols = (uint16_t)effective_cols;
+    }
 
     if (p->scrollback_offset > 0) {
         p->scrollback_offset++;
@@ -961,20 +1299,15 @@ static int term_sb_popline(int cols, VTermScreenCell *cells, void *user) {
     Pane *p = (Pane *)user;
     if (!p || p->scrollback_count <= 0 || !p->sb_lines) return 0;
     p->scrollback_count--;
-    SbLine *line = &p->sb_lines[p->scrollback_count];
-    for (int c = 0; c < cols; c++) {
-        memset(&cells[c], 0, sizeof(VTermScreenCell));
-        cells[c].chars[0] = ' ';
-        cells[c].width = 1;
-        cells[c].fg.type = VTERM_COLOR_DEFAULT_FG;
-        cells[c].bg.type = VTERM_COLOR_DEFAULT_BG;
+    SbLine *line = sb_line_at(p, p->scrollback_count);
+    decode_scrollback_line(line, cells, cols);
+    if (line->data_cap > 256) {
+        free(line->data);
+        line->data = NULL;
+        line->data_cap = 0;
     }
-    if (line->cells) {
-        int copy_cols = line->cols < cols ? line->cols : cols;
-        memcpy(cells, line->cells, (size_t)copy_cols * sizeof(VTermScreenCell));
-        free(line->cells);
-        line->cells = NULL;
-    }
+    line->data_len = 0;
+    line->cols = 0;
     if (p->scrollback_offset > p->scrollback_count) {
         p->scrollback_offset = p->scrollback_count;
     }
@@ -1116,15 +1449,7 @@ static void free_pane(Pane *p) {
         kill(p->pid, SIGHUP);
         waitpid(p->pid, NULL, WNOHANG);
     }
-    if (p->sb_lines) {
-        for (int i = 0; i < p->scrollback_count; i++) {
-            free(p->sb_lines[i].cells);
-        }
-        free(p->sb_lines);
-        p->sb_lines = NULL;
-    }
-    p->scrollback_cap = 0;
-    p->scrollback_count = 0;
+    free_pane_scrollback(p);
     if (p->vterm) vterm_free(p->vterm);
     free(p);
     trim_heap_memory();
@@ -1324,6 +1649,7 @@ static void close_tab(int idx) {
     if (app.active_tab < 0) {
         app.active_tab = 0;
     }
+    trim_heap_memory();
     app.needs_render = 1;
 }
 
@@ -1512,6 +1838,7 @@ static void update_font(void) {
         app.scaled_font = NULL;
     }
     memset(app.ascii_glyph_valid, 0, sizeof(app.ascii_glyph_valid));
+    memset(app.unicode_glyphs, 0, sizeof(app.unicode_glyphs));
 
     PangoFont *pfont = pango_context_load_font(context, app.font_desc);
     if (pfont) {
@@ -1536,6 +1863,49 @@ static void update_font(void) {
     }
 }
 
+static inline int lookup_cached_glyph(uint32_t cp, unsigned long *out_idx) {
+    if (!app.scaled_font) return 0;
+    if (cp >= 33 && cp <= 126) {
+        if (app.ascii_glyph_valid[cp]) {
+            *out_idx = app.ascii_glyphs[cp];
+            return 1;
+        }
+        return 0;
+    }
+    if (cp < 0x80 || cp > 0xFFFF) return 0;
+    uint32_t slot = cp % UNICODE_GLYPH_CACHE;
+    UnicodeGlyphEntry *e = &app.unicode_glyphs[slot];
+    if (e->valid && e->codepoint == cp) {
+        if (e->glyph_index == 0) return 0;
+        *out_idx = e->glyph_index;
+        return 1;
+    }
+    char utf8[8];
+    int len = ucs4_to_utf8(cp, utf8);
+    cairo_glyph_t *glyphs = NULL;
+    int num_glyphs = 0;
+    unsigned long found_idx = 0;
+    if (cairo_scaled_font_text_to_glyphs(app.scaled_font, 0.0, 0.0, utf8, len,
+                                         &glyphs, &num_glyphs, NULL, NULL, NULL) == CAIRO_STATUS_SUCCESS) {
+        if (num_glyphs == 1 && glyphs && glyphs[0].index != 0) {
+            cairo_text_extents_t ext;
+            cairo_scaled_font_glyph_extents(app.scaled_font, glyphs, 1, &ext);
+            if (ext.width <= (double)(app.font_width > 0 ? app.font_width : 8) * 1.15) {
+                found_idx = glyphs[0].index;
+            }
+        }
+        if (glyphs) cairo_glyph_free(glyphs);
+    }
+    e->codepoint = cp;
+    e->glyph_index = found_idx;
+    e->valid = 1;
+    if (found_idx != 0) {
+        *out_idx = found_idx;
+        return 1;
+    }
+    return 0;
+}
+
 static void create_buffer(void) {
     if (app.width <= 0 || app.height <= 0) return;
     cleanup_buffer();
@@ -1543,9 +1913,9 @@ static void create_buffer(void) {
     int stride = app.width * 4;
     size_t needed_size = (size_t)stride * (size_t)app.height;
 
-    if (!app.shm_pool || needed_size > app.shm_size || app.shm_size > needed_size * 4) {
+    if (!app.shm_pool || needed_size > app.shm_size || app.shm_size > needed_size * 2) {
         cleanup_shm();
-        size_t alloc_size = needed_size + (needed_size / 4);
+        size_t alloc_size = (needed_size + 4095) & ~(size_t)4095;
         int fd = create_shm_file((off_t)alloc_size);
         if (fd < 0) return;
         void *data = mmap(NULL, alloc_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -1687,12 +2057,8 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
                               double default_fg_r, double default_fg_g, double default_fg_b) {
     if (!p || !p->vtscreen || p->cols <= 0 || p->rows <= 0 || p->pw <= 0 || p->ph <= 0) return;
 
-    if (app.render_row_cells_cap < p->cols) {
-        VTermScreenCell *tmp = realloc(app.render_row_cells, sizeof(VTermScreenCell) * (size_t)p->cols);
-        if (!tmp) return;
-        app.render_row_cells = tmp;
-        app.render_row_cells_cap = p->cols;
-    }
+    VTermScreenCell *row_cells = ensure_row_cells(p->cols);
+    if (!row_cells) return;
     if (app.render_glyphs_cap < p->cols) {
         cairo_glyph_t *tmp = realloc(app.render_glyphs, sizeof(cairo_glyph_t) * (size_t)p->cols);
         if (!tmp) return;
@@ -1700,7 +2066,6 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
         app.render_glyphs_cap = p->cols;
     }
 
-    VTermScreenCell *row_cells = app.render_row_cells;
     cairo_glyph_t *glyphs = app.render_glyphs;
 
     int s_line = 0, s_col = 0, e_line = 0, e_col = 0;
@@ -1816,18 +2181,19 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
             }
 
             uint32_t ch0 = cell->chars[0];
-            int is_cached_ascii = (ch0 >= 33 && ch0 <= 126 &&
+            unsigned long gidx = 0;
+            int is_cached_glyph = (cell_w == 1 &&
                                    (cell->chars[1] == 0 || cell->chars[1] == (uint32_t)-1) &&
-                                   app.ascii_glyph_valid[ch0]);
+                                   lookup_cached_glyph(ch0, &gidx));
 
-            if (is_cached_ascii) {
+            if (is_cached_glyph) {
                 if (glyph_count > 0 && (fg_r != cur_fg_r || fg_g != cur_fg_g || fg_b != cur_fg_b)) {
                     cairo_set_source_rgb(app.cr, cur_fg_r, cur_fg_g, cur_fg_b);
                     cairo_show_glyphs(app.cr, glyphs, glyph_count);
                     glyph_count = 0;
                 }
                 cur_fg_r = fg_r; cur_fg_g = fg_g; cur_fg_b = fg_b;
-                glyphs[glyph_count].index = app.ascii_glyphs[ch0];
+                glyphs[glyph_count].index = gidx;
                 glyphs[glyph_count].x = (double)col * fw_unit;
                 glyphs[glyph_count].y = y + app.font_baseline;
                 glyph_count++;
@@ -1837,7 +2203,7 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
                     cairo_show_glyphs(app.cr, glyphs, glyph_count);
                     glyph_count = 0;
                 }
-                char utf8[16] = {0};
+                char utf8[32] = {0};
                 int len = get_cell_str(cell, utf8);
                 double x = (double)col * fw_unit;
                 double cell_fw = fw_unit * (double)cell_w;
@@ -1946,13 +2312,14 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
                     if (cursor_cell.chars[0] && cursor_cell.chars[0] != ' ' && cursor_cell.chars[0] != (uint32_t)-1) {
                         cairo_set_source_rgb(app.cr, bg_r, bg_g, bg_b);
                         uint32_t ch0 = cursor_cell.chars[0];
-                        if (ch0 >= 33 && ch0 <= 126 &&
+                        unsigned long gidx = 0;
+                        if (get_cell_width(&cursor_cell) == 1 &&
                             (cursor_cell.chars[1] == 0 || cursor_cell.chars[1] == (uint32_t)-1) &&
-                            app.ascii_glyph_valid[ch0]) {
-                            cairo_glyph_t cg_one = { app.ascii_glyphs[ch0], cursor_x, cursor_y + app.font_baseline };
+                            lookup_cached_glyph(ch0, &gidx)) {
+                            cairo_glyph_t cg_one = { gidx, cursor_x, cursor_y + app.font_baseline };
                             cairo_show_glyphs(app.cr, &cg_one, 1);
                         } else {
-                            char ch_buf[16] = {0};
+                            char ch_buf[32] = {0};
                             int ch_len = get_cell_str(&cursor_cell, ch_buf);
                             cairo_move_to(app.cr, cursor_x, cursor_y);
                             pango_layout_set_text(app.pango_layout, ch_buf, ch_len);
@@ -2610,10 +2977,20 @@ static void keyboard_keymap(void *data, struct wl_keyboard *kb, uint32_t format,
     if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) { close(fd); return; }
     char *map_str = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (map_str == MAP_FAILED) { close(fd); return; }
+    if (app.xkb_state) {
+        xkb_state_unref(app.xkb_state);
+        app.xkb_state = NULL;
+    }
+    if (app.xkb_keymap) {
+        xkb_keymap_unref(app.xkb_keymap);
+        app.xkb_keymap = NULL;
+    }
     app.xkb_keymap = xkb_keymap_new_from_string(app.xkb_ctx, map_str, XKB_KEYMAP_FORMAT_TEXT_V1, 0);
     munmap(map_str, size);
     close(fd);
-    app.xkb_state = xkb_state_new(app.xkb_keymap);
+    if (app.xkb_keymap) {
+        app.xkb_state = xkb_state_new(app.xkb_keymap);
+    }
 }
 
 static int handle_prefix_command(xkb_keysym_t sym, int ctrl, char utf8_ch) {
@@ -2685,7 +3062,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         return;
     }
 
-    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+    if (state == WL_KEYBOARD_KEY_STATE_PRESSED && app.xkb_state && app.xkb_keymap) {
         uint32_t mods = xkb_state_serialize_mods(app.xkb_state, XKB_STATE_MODS_DEPRESSED | XKB_STATE_MODS_LATCHED | XKB_STATE_MODS_EFFECTIVE);
         xkb_mod_index_t ctrl_idx = xkb_keymap_mod_get_index(app.xkb_keymap, XKB_MOD_NAME_CTRL);
         xkb_mod_index_t alt_idx = xkb_keymap_mod_get_index(app.xkb_keymap, XKB_MOD_NAME_ALT);
@@ -2695,7 +3072,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         int alt = (alt_idx != XKB_MOD_INVALID && (mods & (1 << alt_idx))) ? 1 : 0;
         int shift = (shift_idx != XKB_MOD_INVALID && (mods & (1 << shift_idx))) ? 1 : 0;
 
-        xkb_keysym_t sym = app.xkb_state ? xkb_state_key_get_one_sym(app.xkb_state, keycode) : XKB_KEY_NoSymbol;
+        xkb_keysym_t sym = xkb_state_key_get_one_sym(app.xkb_state, keycode);
         if (sym == XKB_KEY_Shift_L || sym == XKB_KEY_Shift_R || sym == XKB_KEY_Control_L || sym == XKB_KEY_Control_R ||
             sym == XKB_KEY_Alt_L || sym == XKB_KEY_Alt_R || sym == XKB_KEY_Super_L || sym == XKB_KEY_Super_R) return;
 
@@ -2713,9 +3090,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
 
         if (app.prefix_mode) {
             char tmp[16] = {0};
-            if (app.xkb_state) {
-                xkb_state_key_get_utf8(app.xkb_state, keycode, tmp, sizeof(tmp));
-            }
+            xkb_state_key_get_utf8(app.xkb_state, keycode, tmp, sizeof(tmp));
             handle_prefix_command(sym, ctrl, tmp[0]);
             app.held_keycode = 0;
             app.held_bytes_len = 0;
@@ -2842,7 +3217,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         } else if (sym == XKB_KEY_Left) {
             if (ctrl) { memcpy(buf, "\033[1;5D", 6); len = 6; }
             else { memcpy(buf, "\033[D", 3); len = 3; }
-        } else if (app.xkb_state) {
+        } else {
             len = xkb_state_key_get_utf8(app.xkb_state, keycode, buf, sizeof(buf));
         }
 
@@ -3266,6 +3641,8 @@ int main(int argc, char *argv[]) {
     while (app.num_tabs > 0) {
         close_tab(app.num_tabs - 1);
     }
+    free_binds();
+    free(app.sb_encode_buf);
     free(app.render_row_cells);
     free(app.render_glyphs);
     free(app.clipboard_text);
@@ -3279,8 +3656,25 @@ int main(int argc, char *argv[]) {
     if (app.scaled_font) cairo_scaled_font_destroy(app.scaled_font);
     if (app.pango_layout) g_object_unref(app.pango_layout);
     if (app.font_desc) pango_font_description_free(app.font_desc);
+    if (app.xkb_state) xkb_state_unref(app.xkb_state);
+    if (app.xkb_keymap) xkb_keymap_unref(app.xkb_keymap);
+    if (app.xkb_ctx) xkb_context_unref(app.xkb_ctx);
+    if (app.cursor_surface) wl_surface_destroy(app.cursor_surface);
+    if (app.cursor_theme) wl_cursor_theme_destroy(app.cursor_theme);
     if (app.data_source) wl_data_source_destroy(app.data_source);
+    if (app.data_device) wl_data_device_destroy(app.data_device);
+    if (app.data_device_manager) wl_data_device_manager_destroy(app.data_device_manager);
+    if (app.keyboard) wl_keyboard_destroy(app.keyboard);
+    if (app.pointer) wl_pointer_destroy(app.pointer);
+    if (app.seat) wl_seat_destroy(app.seat);
+    if (app.xdg_toplevel) xdg_toplevel_destroy(app.xdg_toplevel);
+    if (app.xdg_surface) xdg_surface_destroy(app.xdg_surface);
+    if (app.surface) wl_surface_destroy(app.surface);
+    if (app.xdg_wm_base) xdg_wm_base_destroy(app.xdg_wm_base);
+    if (app.shm) wl_shm_destroy(app.shm);
+    if (app.compositor) wl_compositor_destroy(app.compositor);
+    if (app.registry) wl_registry_destroy(app.registry);
     if (app.inotify_fd >= 0) close(app.inotify_fd);
-    wl_display_disconnect(app.display);
+    if (app.display) wl_display_disconnect(app.display);
     return 0;
 }

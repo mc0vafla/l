@@ -1388,6 +1388,9 @@ static Pane *create_pane(int px, int py, int pw, int ph, const char *cwd, const 
         term_attr.c_cc[VTIME] = 0;
     }
     term_attr.c_iflag |= (ICRNL | IXON);
+#ifdef IUTF8
+    term_attr.c_iflag |= IUTF8;
+#endif
     term_attr.c_oflag |= (OPOST | ONLCR);
     term_attr.c_lflag |= (ECHO | ICANON | ISIG | IEXTEN);
     term_attr.c_cc[VERASE] = 0x7f;
@@ -2227,6 +2230,9 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
                 } else {
                     cairo_move_to(app.cr, x, y);
                     pango_cairo_show_layout(app.cr, app.pango_layout);
+                }
+                if (app.scaled_font) {
+                    cairo_set_scaled_font(app.cr, app.scaled_font);
                 }
             }
 

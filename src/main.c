@@ -115,6 +115,9 @@ typedef struct {
     int sel_start_col;
     int sel_end_line;
     int sel_end_col;
+
+    uint8_t utf8_carry[4];
+    uint8_t utf8_carry_len;
 } Pane;
 
 typedef enum {
@@ -3646,10 +3649,41 @@ int main(int argc, char *argv[]) {
             size_t total_read = 0;
             int dead = 0;
             while (total_read < 65536) {
-                ssize_t n = read(p->pty_master, buf, sizeof(buf) - 1);
+                int carry = p->utf8_carry_len;
+                if (carry > 0 && carry <= 4) {
+                    memcpy(buf, p->utf8_carry, (size_t)carry);
+                } else {
+                    carry = 0;
+                }
+                ssize_t n = read(p->pty_master, buf + carry, sizeof(buf) - 1 - (size_t)carry);
                 if (n > 0) {
-                    buf[n] = '\0';
-                    vterm_input_write(p->vterm, buf, (size_t)n);
+                    size_t total = (size_t)carry + (size_t)n;
+                    p->utf8_carry_len = 0;
+                    int new_carry = 0;
+                    if (total > 0 && (unsigned char)buf[total - 1] >= 0x80) {
+                        size_t check = total < 3 ? total : 3;
+                        for (size_t back = 1; back <= check; back++) {
+                            unsigned char b = (unsigned char)buf[total - back];
+                            if ((b & 0xC0) == 0x80) continue;
+                            int expected = 0;
+                            if ((b & 0xE0) == 0xC0) expected = 2;
+                            else if ((b & 0xF0) == 0xE0) expected = 3;
+                            else if ((b & 0xF8) == 0xF0) expected = 4;
+                            if (expected > 0 && (int)back < expected) {
+                                new_carry = (int)back;
+                            }
+                            break;
+                        }
+                    }
+                    if (new_carry > 0 && new_carry <= 4) {
+                        memcpy(p->utf8_carry, buf + total - (size_t)new_carry, (size_t)new_carry);
+                        p->utf8_carry_len = (uint8_t)new_carry;
+                        total -= (size_t)new_carry;
+                    }
+                    if (total > 0) {
+                        buf[total] = '\0';
+                        vterm_input_write(p->vterm, buf, total);
+                    }
                     total_read += (size_t)n;
                 } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                     break;

@@ -422,10 +422,8 @@ static void get_scrollback_line(const Pane *p, int line_idx, VTermScreenCell *ce
         memset(&cells_out[c], 0, sizeof(VTermScreenCell));
         cells_out[c].chars[0] = ' ';
         cells_out[c].width = 1;
-        cells_out[c].fg.type = VTERM_COLOR_INDEXED;
-        cells_out[c].fg.indexed.idx = 7;
-        cells_out[c].bg.type = VTERM_COLOR_INDEXED;
-        cells_out[c].bg.indexed.idx = 0;
+        cells_out[c].fg.type = VTERM_COLOR_DEFAULT_FG;
+        cells_out[c].bg.type = VTERM_COLOR_DEFAULT_BG;
     }
     if (!p || line_idx < 0 || line_idx >= p->scrollback_count || !p->sb_lines) return;
     SbLine *line = &p->sb_lines[line_idx];
@@ -933,8 +931,7 @@ static int term_sb_pushline(int cols, const VTermScreenCell *cells, void *user) 
         const VTermScreenCell *c = &cells[effective_cols - 1];
         int empty_ch = (c->chars[0] == 0 || c->chars[0] == ' ');
         int plain_attrs = (!c->attrs.reverse && !c->attrs.underline && !c->attrs.strike);
-        int default_bg = (VTERM_COLOR_IS_DEFAULT_BG(&c->bg) ||
-                          (VTERM_COLOR_IS_INDEXED(&c->bg) && c->bg.indexed.idx == 0));
+        int default_bg = VTERM_COLOR_IS_DEFAULT_BG(&c->bg);
         if (empty_ch && plain_attrs && default_bg) {
             effective_cols--;
         } else {
@@ -969,10 +966,8 @@ static int term_sb_popline(int cols, VTermScreenCell *cells, void *user) {
         memset(&cells[c], 0, sizeof(VTermScreenCell));
         cells[c].chars[0] = ' ';
         cells[c].width = 1;
-        cells[c].fg.type = VTERM_COLOR_INDEXED;
-        cells[c].fg.indexed.idx = 7;
-        cells[c].bg.type = VTERM_COLOR_INDEXED;
-        cells[c].bg.indexed.idx = 0;
+        cells[c].fg.type = VTERM_COLOR_DEFAULT_FG;
+        cells[c].bg.type = VTERM_COLOR_DEFAULT_BG;
     }
     if (line->cells) {
         int copy_cols = line->cols < cols ? line->cols : cols;

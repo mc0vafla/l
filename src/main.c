@@ -114,6 +114,7 @@ typedef enum {
 typedef struct Node {
     NodeType type;
     int px, py, pw, ph;
+    double ratio;
     Pane *pane;
     struct Node *left;
     struct Node *right;
@@ -149,8 +150,10 @@ typedef struct {
     struct wl_cursor_theme *cursor_theme;
     struct wl_cursor *cursor_text;
     struct wl_cursor *cursor_default;
+    struct wl_cursor *cursor_h_resize;
+    struct wl_cursor *cursor_v_resize;
     struct wl_surface *cursor_surface;
-    int current_cursor_is_text;
+    int current_cursor_mode;
 
     int shm_fd;
     struct wl_shm_pool *shm_pool;
@@ -205,6 +208,8 @@ typedef struct {
     Pane *dragging_sb_pane;
     Pane *hovered_sb_pane;
     Pane *sel_pane;
+    Node *dragging_split;
+    Node *hovered_split;
 
     int alt_pressed;
     int ctrl_pressed;
@@ -1159,16 +1164,30 @@ static void layout_node(Node *node, int px, int py, int pw, int ph) {
             resize_pane_pty(p);
         }
     } else if (node->type == NODE_SPLIT_V) {
-        int lw = (pw - DIVIDER_SIZE) / 2;
-        if (lw < 1) lw = 1;
-        int rw = pw - DIVIDER_SIZE - lw;
+        double r = (node->ratio > 0.01 && node->ratio < 0.99) ? node->ratio : 0.5;
+        int avail = pw - DIVIDER_SIZE;
+        if (avail < 2) avail = 2;
+        int min_px = (app.font_width > 0 ? app.font_width : 8) * 4;
+        if (min_px * 2 > avail) min_px = avail / 4;
+        if (min_px < 1) min_px = 1;
+        int lw = (int)((double)avail * r + 0.5);
+        if (lw < min_px) lw = min_px;
+        if (lw > avail - min_px) lw = avail - min_px;
+        int rw = avail - lw;
         if (rw < 1) rw = 1;
         layout_node(node->left, px, py, lw, ph);
         layout_node(node->right, px + lw + DIVIDER_SIZE, py, rw, ph);
     } else if (node->type == NODE_SPLIT_H) {
-        int th = (ph - DIVIDER_SIZE) / 2;
-        if (th < 1) th = 1;
-        int bh = ph - DIVIDER_SIZE - th;
+        double r = (node->ratio > 0.01 && node->ratio < 0.99) ? node->ratio : 0.5;
+        int avail = ph - DIVIDER_SIZE;
+        if (avail < 2) avail = 2;
+        int min_px = (app.font_height > 0 ? app.font_height : 16) * 2;
+        if (min_px * 2 > avail) min_px = avail / 4;
+        if (min_px < 1) min_px = 1;
+        int th = (int)((double)avail * r + 0.5);
+        if (th < min_px) th = min_px;
+        if (th > avail - min_px) th = avail - min_px;
+        int bh = avail - th;
         if (bh < 1) bh = 1;
         layout_node(node->left, px, py, pw, th);
         layout_node(node->right, px, py + th + DIVIDER_SIZE, pw, bh);
@@ -1232,6 +1251,26 @@ static Node *find_leaf_at(Node *node, double mx, double my) {
     return find_leaf_at(node->right, mx, my);
 }
 
+static Node *find_divider_at(Node *node, double mx, double my) {
+    if (!node || node->type == NODE_LEAF) return NULL;
+    if (node->type == NODE_SPLIT_V && node->left && node->right) {
+        double dx1 = (double)(node->left->px + node->left->pw) - 3.0;
+        double dx2 = (double)(node->left->px + node->left->pw + DIVIDER_SIZE) + 3.0;
+        if (mx >= dx1 && mx <= dx2 && my >= (double)node->py && my < (double)(node->py + node->ph)) {
+            return node;
+        }
+    } else if (node->type == NODE_SPLIT_H && node->left && node->right) {
+        double dy1 = (double)(node->left->py + node->left->ph) - 3.0;
+        double dy2 = (double)(node->left->py + node->left->ph + DIVIDER_SIZE) + 3.0;
+        if (my >= dy1 && my <= dy2 && mx >= (double)node->px && mx < (double)(node->px + node->pw)) {
+            return node;
+        }
+    }
+    Node *found = find_divider_at(node->left, mx, my);
+    if (found) return found;
+    return find_divider_at(node->right, mx, my);
+}
+
 static int create_tab(const char *cwd, const char *cmd) {
     if (app.num_tabs >= MAX_TABS) return -1;
 
@@ -1273,6 +1312,8 @@ static int create_tab(const char *cwd, const char *cmd) {
 
 static void close_tab(int idx) {
     if (idx < 0 || idx >= app.num_tabs) return;
+    app.dragging_split = NULL;
+    app.hovered_split = NULL;
     Tab *t = app.tabs[idx];
     free_node_tree(t->root);
     free(t);
@@ -1326,12 +1367,15 @@ static void split_active_pane(int vertical) {
     new_leaf->parent = cur;
 
     cur->type = vertical ? NODE_SPLIT_V : NODE_SPLIT_H;
+    cur->ratio = 0.5;
     cur->pane = NULL;
     cur->left = old_leaf;
     cur->right = new_leaf;
 
     app.hovered_sb_pane = NULL;
     app.dragging_sb_pane = NULL;
+    app.dragging_split = NULL;
+    app.hovered_split = NULL;
     t->active = new_leaf;
     layout_node(cur, cur->px, cur->py, cur->pw, cur->ph);
     app.needs_render = 1;
@@ -1339,6 +1383,8 @@ static void split_active_pane(int vertical) {
 
 static void close_node(Tab *t, int tab_idx, Node *leaf) {
     if (!t || !leaf || leaf->type != NODE_LEAF) return;
+    app.dragging_split = NULL;
+    app.hovered_split = NULL;
     Node *parent = leaf->parent;
     if (!parent) {
         close_tab(tab_idx);
@@ -1595,21 +1641,35 @@ static inline void get_cell_colors(const VTermScreenCell *cell, double default_r
 static void update_cursor_shape(uint32_t serial) {
     if (!app.pointer) return;
     struct wl_cursor *cursor = app.cursor_default;
-    int is_text = 0;
-    Pane *hp = NULL;
-    if (app.num_tabs > 0 && app.active_tab >= 0 && app.active_tab < app.num_tabs) {
-        Node *leaf = find_leaf_at(app.tabs[app.active_tab]->root, app.mouse_x, app.mouse_y);
-        if (leaf) hp = leaf->pane;
+    int mode = 0;
+    Node *div_node = app.dragging_split;
+    if (!div_node && app.num_tabs > 0 && app.active_tab >= 0 && app.active_tab < app.num_tabs) {
+        div_node = find_divider_at(app.tabs[app.active_tab]->root, app.mouse_x, app.mouse_y);
     }
-    if (hp && (!hp->is_altscreen || app.alt_pressed)) {
-        double text_right_bound = (double)(hp->px + hp->pw - get_pane_sb_pad(hp));
-        if (app.mouse_x >= hp->px && app.mouse_x < text_right_bound &&
-            app.mouse_y >= hp->py && app.mouse_y < hp->py + hp->ph) {
-            is_text = 1;
-            cursor = app.cursor_text ? app.cursor_text : app.cursor_default;
+    if (div_node) {
+        if (div_node->type == NODE_SPLIT_V) {
+            mode = 2;
+            cursor = app.cursor_h_resize ? app.cursor_h_resize : app.cursor_default;
+        } else if (div_node->type == NODE_SPLIT_H) {
+            mode = 3;
+            cursor = app.cursor_v_resize ? app.cursor_v_resize : app.cursor_default;
+        }
+    } else {
+        Pane *hp = NULL;
+        if (app.num_tabs > 0 && app.active_tab >= 0 && app.active_tab < app.num_tabs) {
+            Node *leaf = find_leaf_at(app.tabs[app.active_tab]->root, app.mouse_x, app.mouse_y);
+            if (leaf) hp = leaf->pane;
+        }
+        if (hp && (!hp->is_altscreen || app.alt_pressed)) {
+            double text_right_bound = (double)(hp->px + hp->pw - get_pane_sb_pad(hp));
+            if (app.mouse_x >= hp->px && app.mouse_x < text_right_bound &&
+                app.mouse_y >= hp->py && app.mouse_y < hp->py + hp->ph) {
+                mode = 1;
+                cursor = app.cursor_text ? app.cursor_text : app.cursor_default;
+            }
         }
     }
-    app.current_cursor_is_text = is_text;
+    app.current_cursor_mode = mode;
     if (cursor && cursor->image_count > 0) {
         struct wl_cursor_image *image = cursor->images[0];
         if (!app.cursor_surface) app.cursor_surface = wl_compositor_create_surface(app.compositor);
@@ -1951,14 +2011,16 @@ static void render_node_cairo(Node *node, const Node *active_leaf,
     render_node_cairo(node->left, active_leaf, bg_r, bg_g, bg_b, default_fg_r, default_fg_g, default_fg_b);
     render_node_cairo(node->right, active_leaf, bg_r, bg_g, bg_b, default_fg_r, default_fg_g, default_fg_b);
 
-    cairo_set_source_rgba(app.cr, default_fg_r, default_fg_g, default_fg_b, 0.25);
+    int div_active = (node == app.hovered_split || node == app.dragging_split);
+    cairo_set_source_rgba(app.cr, default_fg_r, default_fg_g, default_fg_b, div_active ? 0.65 : 0.25);
+    double div_thick = div_active ? 2.0 : 1.0;
     if (node->type == NODE_SPLIT_V) {
-        double dx = (double)(node->left->px + node->left->pw) + (DIVIDER_SIZE / 2.0) - 0.5;
-        cairo_rectangle(app.cr, dx, (double)node->py, 1.0, (double)node->ph);
+        double dx = (double)(node->left->px + node->left->pw) + (DIVIDER_SIZE / 2.0) - (div_thick / 2.0);
+        cairo_rectangle(app.cr, dx, (double)node->py, div_thick, (double)node->ph);
         cairo_fill(app.cr);
     } else if (node->type == NODE_SPLIT_H) {
-        double dy = (double)(node->left->py + node->left->ph) + (DIVIDER_SIZE / 2.0) - 0.5;
-        cairo_rectangle(app.cr, (double)node->px, dy, (double)node->pw, 1.0);
+        double dy = (double)(node->left->py + node->left->ph) + (DIVIDER_SIZE / 2.0) - (div_thick / 2.0);
+        cairo_rectangle(app.cr, (double)node->px, dy, (double)node->pw, div_thick);
         cairo_fill(app.cr);
     }
 }
@@ -2168,6 +2230,11 @@ static void pointer_handle_leave(void *data, struct wl_pointer *pointer, uint32_
     app.middle_button_pressed = 0;
     app.middle_drag_pane = NULL;
     app.dragging_sb_pane = NULL;
+    if (app.dragging_split || app.hovered_split) {
+        app.dragging_split = NULL;
+        app.hovered_split = NULL;
+        app.needs_render = 1;
+    }
 }
 
 static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
@@ -2175,21 +2242,61 @@ static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32
     app.mouse_x = wl_fixed_to_double(sx);
     app.mouse_y = wl_fixed_to_double(sy);
 
+    if (app.dragging_split) {
+        Node *sn = app.dragging_split;
+        if (sn->type == NODE_SPLIT_V) {
+            int avail = sn->pw - DIVIDER_SIZE;
+            if (avail > 0) {
+                double new_lw = app.mouse_x - (double)sn->px - (DIVIDER_SIZE / 2.0);
+                double min_px = (double)((app.font_width > 0 ? app.font_width : 8) * 4);
+                if (min_px * 2.0 > (double)avail) min_px = (double)avail / 4.0;
+                if (new_lw < min_px) new_lw = min_px;
+                if (new_lw > (double)avail - min_px) new_lw = (double)avail - min_px;
+                sn->ratio = new_lw / (double)avail;
+                layout_node(sn, sn->px, sn->py, sn->pw, sn->ph);
+                app.needs_render = 1;
+            }
+        } else if (sn->type == NODE_SPLIT_H) {
+            int avail = sn->ph - DIVIDER_SIZE;
+            if (avail > 0) {
+                double new_th = app.mouse_y - (double)sn->py - (DIVIDER_SIZE / 2.0);
+                double min_px = (double)((app.font_height > 0 ? app.font_height : 16) * 2);
+                if (min_px * 2.0 > (double)avail) min_px = (double)avail / 4.0;
+                if (new_th < min_px) new_th = min_px;
+                if (new_th > (double)avail - min_px) new_th = (double)avail - min_px;
+                sn->ratio = new_th / (double)avail;
+                layout_node(sn, sn->px, sn->py, sn->pw, sn->ph);
+                app.needs_render = 1;
+            }
+        }
+        return;
+    }
+
+    Node *div_hover = NULL;
     Node *hover_leaf = NULL;
     if (app.num_tabs > 0 && app.active_tab >= 0 && app.active_tab < app.num_tabs) {
-        hover_leaf = find_leaf_at(app.tabs[app.active_tab]->root, app.mouse_x, app.mouse_y);
+        div_hover = find_divider_at(app.tabs[app.active_tab]->root, app.mouse_x, app.mouse_y);
+        if (!div_hover) {
+            hover_leaf = find_leaf_at(app.tabs[app.active_tab]->root, app.mouse_x, app.mouse_y);
+        }
+    }
+    if (div_hover != app.hovered_split) {
+        app.hovered_split = div_hover;
+        app.needs_render = 1;
     }
     Pane *hp = hover_leaf ? hover_leaf->pane : NULL;
 
-    int is_text = 0;
-    if (hp && (!hp->is_altscreen || app.alt_pressed)) {
+    int desired_mode = 0;
+    if (div_hover) {
+        desired_mode = (div_hover->type == NODE_SPLIT_V) ? 2 : 3;
+    } else if (hp && (!hp->is_altscreen || app.alt_pressed)) {
         double text_right_bound = (double)(hp->px + hp->pw - get_pane_sb_pad(hp));
         if (app.mouse_x >= hp->px && app.mouse_x < text_right_bound &&
             app.mouse_y >= hp->py && app.mouse_y < hp->py + hp->ph) {
-            is_text = 1;
+            desired_mode = 1;
         }
     }
-    if (is_text != app.current_cursor_is_text) update_cursor_shape(time);
+    if (desired_mode != app.current_cursor_mode) update_cursor_shape(time);
 
     Pane *new_hover_sb = NULL;
     if (hp && !hp->is_altscreen && hp->scrollback_count > 0 && hp->pw > SCROLLBAR_WIDTH + 16) {
@@ -2295,6 +2402,18 @@ static void pointer_handle_button(void *data, struct wl_pointer *pointer, uint32
         }
     }
 
+    if (button == 0x110 && state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        Node *div_node = find_divider_at(t->root, app.mouse_x, app.mouse_y);
+        if (div_node) {
+            app.left_button_pressed = 1;
+            app.dragging_split = div_node;
+            app.hovered_split = div_node;
+            update_cursor_shape(serial);
+            app.needs_render = 1;
+            return;
+        }
+    }
+
     Node *target = find_leaf_at(t->root, app.mouse_x, app.mouse_y);
     Pane *p = target ? target->pane : NULL;
 
@@ -2365,6 +2484,12 @@ static void pointer_handle_button(void *data, struct wl_pointer *pointer, uint32
         } else if (state == WL_POINTER_BUTTON_STATE_RELEASED) {
             app.left_button_pressed = 0;
             app.dragging_sb_pane = NULL;
+            if (app.dragging_split) {
+                app.dragging_split = NULL;
+                update_cursor_shape(serial);
+                app.needs_render = 1;
+                return;
+            }
             if (app.sel_pane && app.sel_pane->sel_dragging) {
                 Pane *sp = app.sel_pane;
                 sp->sel_dragging = 0;
@@ -2819,6 +2944,10 @@ static void seat_handle_capabilities(void *data, struct wl_seat *seat, uint32_t 
             app.cursor_text = wl_cursor_theme_get_cursor(app.cursor_theme, "xterm");
             if (!app.cursor_text) app.cursor_text = wl_cursor_theme_get_cursor(app.cursor_theme, "text");
             app.cursor_default = wl_cursor_theme_get_cursor(app.cursor_theme, "left_ptr");
+            app.cursor_h_resize = wl_cursor_theme_get_cursor(app.cursor_theme, "ew-resize");
+            if (!app.cursor_h_resize) app.cursor_h_resize = wl_cursor_theme_get_cursor(app.cursor_theme, "sb_h_double_arrow");
+            app.cursor_v_resize = wl_cursor_theme_get_cursor(app.cursor_theme, "ns-resize");
+            if (!app.cursor_v_resize) app.cursor_v_resize = wl_cursor_theme_get_cursor(app.cursor_theme, "sb_v_double_arrow");
         }
     }
     if (app.data_device_manager && !app.data_device) {

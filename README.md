@@ -6,9 +6,7 @@ gcc
 glibc
 wayland
 wayland-protocols
-wayland-cursor
 libxkbcommon
 cairo
 pango
 libvterm
-jsmn (header-only)

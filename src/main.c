@@ -902,7 +902,7 @@ static void load_config(void) {
     app.fg_color = 0xd3c6aa;
     app.padding_x = 6;
     app.padding_y = 6;
-    app.shell = strdup("fish");
+    app.shell = strdup("es");
     memcpy(app.palette, default_palette, sizeof(default_palette));
 
     FILE *f = fopen(path, "r");
@@ -912,7 +912,7 @@ static void load_config(void) {
         mkdir(dirpath, 0755);
         FILE *df = fopen(path, "w");
         if (df) {
-            fprintf(df, "{\n  \"font_family\": \"DepartureMono\",\n  \"font_size\": 12,\n  \"bg_color\": \"#282828\",\n  \"fg_color\": \"#d3c6aa\",\n  \"padding_x\": 6,\n  \"padding_y\": 6,\n  \"shell\": \"fish\",\n  \"binds\": [\n    { \"key\": \"equal\", \"mods\": \"ctrl\", \"action\": \"font_increase\" },\n    { \"key\": \"minus\", \"mods\": \"ctrl\", \"action\": \"font_decrease\" }\n  ]\n}\n");
+            fprintf(df, "{\n  \"font_family\": \"DepartureMono\",\n  \"font_size\": 12,\n  \"bg_color\": \"#282828\",\n  \"fg_color\": \"#d3c6aa\",\n  \"padding_x\": 6,\n  \"padding_y\": 6,\n  \"shell\": \"es\",\n  \"binds\": [\n    { \"key\": \"equal\", \"mods\": \"ctrl\", \"action\": \"font_increase\" },\n    { \"key\": \"minus\", \"mods\": \"ctrl\", \"action\": \"font_decrease\" }\n  ]\n}\n");
             fclose(df);
         }
         f = fopen(path, "r");
@@ -1404,7 +1404,7 @@ static Pane *create_pane(int px, int py, int pw, int ph, const char *cwd, const 
     ws.ws_xpixel = (unsigned short)(text_w > 0 ? text_w : 1);
     ws.ws_ypixel = (unsigned short)(ph > 0 ? ph : 1);
 
-    const char *sh = app.shell ? app.shell : "fish";
+    const char *sh = app.shell ? app.shell : "es";
     const char *base = strrchr(sh, '/');
     snprintf(p->title, sizeof(p->title), "%s", base ? base + 1 : sh);
 

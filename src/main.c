@@ -118,6 +118,9 @@ typedef struct {
 
     uint8_t utf8_carry[4];
     uint8_t utf8_carry_len;
+    pid_t cached_fg_pid;
+    long long cached_title_ms;
+    char cached_title[TAB_TITLE_LEN];
 } Pane;
 
 typedef enum {
@@ -189,6 +192,9 @@ typedef struct {
     int render_row_cells_cap;
     cairo_glyph_t *render_glyphs;
     int render_glyphs_cap;
+    double *render_row_colors;
+    uint8_t *render_row_flags;
+    int render_row_info_cap;
 
     uint8_t *sb_encode_buf;
     size_t sb_encode_cap;
@@ -196,6 +202,9 @@ typedef struct {
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
     struct xkb_state *xkb_state;
+    xkb_mod_index_t mod_ctrl_idx;
+    xkb_mod_index_t mod_alt_idx;
+    xkb_mod_index_t mod_shift_idx;
 
     int width, height;
     int font_width, font_height;
@@ -210,6 +219,10 @@ typedef struct {
     char *shell;
     char *execute_cmd;
     double palette[16][3];
+    double palette256[256][3];
+    double byte_to_double[256];
+    double bg_rgb[3];
+    double fg_rgb[3];
     KeyBind *binds;
     int binds_count;
     int binds_cap;
@@ -258,7 +271,7 @@ typedef struct {
     char initial_cwd[PATH_MAX];
 } Term;
 
-static Term app = { .shm_fd = -1, .inotify_fd = -1, .inotify_wd = -1, .running = 1 };
+static Term app = { .shm_fd = -1, .inotify_fd = -1, .inotify_wd = -1, .running = 1, .mod_ctrl_idx = XKB_MOD_INVALID, .mod_alt_idx = XKB_MOD_INVALID, .mod_shift_idx = XKB_MOD_INVALID };
 static volatile sig_atomic_t g_child_exited = 0;
 
 static void render(void);
@@ -311,6 +324,38 @@ static void on_sigchld(int sig) {
     g_child_exited = 1;
 }
 
+static void rebuild_palette256(void) {
+    for (int i = 0; i < 256; i++) {
+        app.byte_to_double[i] = (double)i / 255.0;
+    }
+    for (int i = 0; i < 16; i++) {
+        app.palette256[i][0] = app.palette[i][0];
+        app.palette256[i][1] = app.palette[i][1];
+        app.palette256[i][2] = app.palette[i][2];
+    }
+    for (int idx = 16; idx < 232; idx++) {
+        int c = idx - 16;
+        int ri = c / 36;
+        int gi = (c % 36) / 6;
+        int bi = c % 6;
+        app.palette256[idx][0] = app.byte_to_double[ri ? ri * 40 + 55 : 0];
+        app.palette256[idx][1] = app.byte_to_double[gi ? gi * 40 + 55 : 0];
+        app.palette256[idx][2] = app.byte_to_double[bi ? bi * 40 + 55 : 0];
+    }
+    for (int idx = 232; idx < 256; idx++) {
+        double v = app.byte_to_double[(idx - 232) * 10 + 8];
+        app.palette256[idx][0] = v;
+        app.palette256[idx][1] = v;
+        app.palette256[idx][2] = v;
+    }
+    app.bg_rgb[0] = app.byte_to_double[(app.bg_color >> 16) & 0xFF];
+    app.bg_rgb[1] = app.byte_to_double[(app.bg_color >> 8) & 0xFF];
+    app.bg_rgb[2] = app.byte_to_double[app.bg_color & 0xFF];
+    app.fg_rgb[0] = app.byte_to_double[(app.fg_color >> 16) & 0xFF];
+    app.fg_rgb[1] = app.byte_to_double[(app.fg_color >> 8) & 0xFF];
+    app.fg_rgb[2] = app.byte_to_double[app.fg_color & 0xFF];
+}
+
 static VTermScreenCell *ensure_row_cells(int cols) {
     if (cols <= 0) return NULL;
     if (app.render_row_cells_cap < cols) {
@@ -320,6 +365,20 @@ static VTermScreenCell *ensure_row_cells(int cols) {
         app.render_row_cells_cap = cols;
     }
     return app.render_row_cells;
+}
+
+static int ensure_row_render_info(int cols) {
+    if (cols <= 0) return 0;
+    if (app.render_row_info_cap < cols) {
+        double *tc = realloc(app.render_row_colors, sizeof(double) * 6 * (size_t)cols);
+        if (!tc) return 0;
+        app.render_row_colors = tc;
+        uint8_t *tf = realloc(app.render_row_flags, sizeof(uint8_t) * (size_t)cols);
+        if (!tf) return 0;
+        app.render_row_flags = tf;
+        app.render_row_info_cap = cols;
+    }
+    return 1;
 }
 
 static int ensure_sb_encode_buf(size_t needed) {
@@ -383,26 +442,35 @@ static int pane_in_active_tab(const Pane *p) {
     return node_contains_pane(app.tabs[app.active_tab]->root, p);
 }
 
-static void get_pane_live_title(const Pane *p, char *buf, size_t cap) {
+static void get_pane_live_title(Pane *p, char *buf, size_t cap) {
     if (p && p->pty_master >= 0) {
         pid_t fg = tcgetpgrp(p->pty_master);
         if (fg > 0) {
+            long long now = get_time_ms();
+            if (fg == p->cached_fg_pid && p->cached_title[0] != '\0' && now - p->cached_title_ms < 200) {
+                snprintf(buf, cap, "%s", p->cached_title);
+                return;
+            }
             char path[64], comm[64];
             snprintf(path, sizeof(path), "/proc/%d/comm", (int)fg);
-            FILE *f = fopen(path, "r");
-            if (f) {
-                if (fgets(comm, sizeof(comm), f)) {
-                    size_t len = strlen(comm);
+            int fd = open(path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                ssize_t n = read(fd, comm, sizeof(comm) - 1);
+                close(fd);
+                if (n > 0) {
+                    comm[n] = '\0';
+                    size_t len = (size_t)n;
                     while (len > 0 && (comm[len - 1] == '\n' || comm[len - 1] == '\r')) {
                         comm[--len] = '\0';
                     }
                     if (comm[0] != '\0') {
+                        p->cached_fg_pid = fg;
+                        p->cached_title_ms = now;
+                        snprintf(p->cached_title, sizeof(p->cached_title), "%s", comm);
                         snprintf(buf, cap, "%s", comm);
-                        fclose(f);
                         return;
                     }
                 }
-                fclose(f);
             }
         }
     }
@@ -480,12 +548,14 @@ static inline SbLine *sb_line_at(const Pane *p, int logical_idx) {
 }
 
 static void decode_scrollback_line(const SbLine *line, VTermScreenCell *cells_out, int out_cols) {
+    VTermScreenCell blank;
+    memset(&blank, 0, sizeof(blank));
+    blank.chars[0] = ' ';
+    blank.width = 1;
+    blank.fg.type = VTERM_COLOR_DEFAULT_FG;
+    blank.bg.type = VTERM_COLOR_DEFAULT_BG;
     for (int c = 0; c < out_cols; c++) {
-        memset(&cells_out[c], 0, sizeof(VTermScreenCell));
-        cells_out[c].chars[0] = ' ';
-        cells_out[c].width = 1;
-        cells_out[c].fg.type = VTERM_COLOR_DEFAULT_FG;
-        cells_out[c].bg.type = VTERM_COLOR_DEFAULT_BG;
+        cells_out[c] = blank;
     }
     if (!line || !line->data || line->data_len == 0) return;
 
@@ -798,7 +868,6 @@ static void copy_selection_to_clipboard(const Pane *p, uint32_t serial) {
         copy_to_clipboard(out, serial);
     }
     free(out);
-    trim_heap_memory();
 }
 
 static inline int jsmntyeq(const char *json, const jsmntok_t *tok, const char *s) {
@@ -904,6 +973,7 @@ static void load_config(void) {
     app.padding_y = 6;
     app.shell = strdup("es");
     memcpy(app.palette, default_palette, sizeof(default_palette));
+    rebuild_palette256();
 
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -1051,11 +1121,11 @@ static void load_config(void) {
             }
         }
     }
+    rebuild_palette256();
     char full_font[128];
     snprintf(full_font, sizeof(full_font), "%s %d", app.font_family, app.font_size);
     app.font_name = strdup(full_font);
     free(buf);
-    trim_heap_memory();
 }
 
 static int term_damage(VTermRect rect, void *user) {
@@ -1279,7 +1349,7 @@ static int term_sb_pushline(int cols, const VTermScreenCell *cells, void *user) 
         slot->data_len = 0;
         slot->cols = 0;
     } else {
-        if (!slot->data || slot->data_cap < epos || slot->data_cap > epos * 2 + 64) {
+        if (!slot->data || slot->data_cap < epos || slot->data_cap > epos * 4 + 128) {
             uint8_t *tmp = realloc(slot->data, epos);
             if (!tmp) return 0;
             slot->data = tmp;
@@ -1459,7 +1529,6 @@ static void free_pane(Pane *p) {
     free_pane_scrollback(p);
     if (p->vterm) vterm_free(p->vterm);
     free(p);
-    trim_heap_memory();
 }
 
 static void layout_node(Node *node, int px, int py, int pw, int ph) {
@@ -1950,21 +2019,10 @@ static void create_buffer(void) {
 }
 
 static inline void indexed_color_to_rgb(int idx, double *r, double *g, double *b) {
-    if (idx >= 0 && idx < 16) {
-        *r = app.palette[idx][0];
-        *g = app.palette[idx][1];
-        *b = app.palette[idx][2];
-    } else if (idx >= 16 && idx < 232) {
-        int c = idx - 16;
-        int ri = c / 36;
-        int gi = (c % 36) / 6;
-        int bi = c % 6;
-        *r = (ri ? ri * 40 + 55 : 0) / 255.0;
-        *g = (gi ? gi * 40 + 55 : 0) / 255.0;
-        *b = (bi ? bi * 40 + 55 : 0) / 255.0;
-    } else if (idx >= 232 && idx <= 255) {
-        double v = ((idx - 232) * 10 + 8) / 255.0;
-        *r = v; *g = v; *b = v;
+    if (idx >= 0 && idx < 256) {
+        *r = app.palette256[idx][0];
+        *g = app.palette256[idx][1];
+        *b = app.palette256[idx][2];
     }
 }
 
@@ -1977,20 +2035,26 @@ static inline void get_cell_colors(const VTermScreenCell *cell, double default_r
     int custom_bg = 0;
 
     if (cell->fg.type == VTERM_COLOR_RGB) {
-        fg_r = cell->fg.rgb.red / 255.0;
-        fg_g = cell->fg.rgb.green / 255.0;
-        fg_b = cell->fg.rgb.blue / 255.0;
+        fg_r = app.byte_to_double[cell->fg.rgb.red];
+        fg_g = app.byte_to_double[cell->fg.rgb.green];
+        fg_b = app.byte_to_double[cell->fg.rgb.blue];
     } else if (cell->fg.type == VTERM_COLOR_INDEXED) {
-        indexed_color_to_rgb(cell->fg.indexed.idx, &fg_r, &fg_g, &fg_b);
+        int idx = cell->fg.indexed.idx;
+        fg_r = app.palette256[idx][0];
+        fg_g = app.palette256[idx][1];
+        fg_b = app.palette256[idx][2];
     }
 
     if (cell->bg.type == VTERM_COLOR_RGB) {
-        cell_bg_r = cell->bg.rgb.red / 255.0;
-        cell_bg_g = cell->bg.rgb.green / 255.0;
-        cell_bg_b = cell->bg.rgb.blue / 255.0;
+        cell_bg_r = app.byte_to_double[cell->bg.rgb.red];
+        cell_bg_g = app.byte_to_double[cell->bg.rgb.green];
+        cell_bg_b = app.byte_to_double[cell->bg.rgb.blue];
         custom_bg = 1;
     } else if (cell->bg.type == VTERM_COLOR_INDEXED) {
-        indexed_color_to_rgb(cell->bg.indexed.idx, &cell_bg_r, &cell_bg_g, &cell_bg_b);
+        int idx = cell->bg.indexed.idx;
+        cell_bg_r = app.palette256[idx][0];
+        cell_bg_g = app.palette256[idx][1];
+        cell_bg_b = app.palette256[idx][2];
         custom_bg = 1;
     }
 
@@ -2065,7 +2129,7 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
     if (!p || !p->vtscreen || p->cols <= 0 || p->rows <= 0 || p->pw <= 0 || p->ph <= 0) return;
 
     VTermScreenCell *row_cells = ensure_row_cells(p->cols);
-    if (!row_cells) return;
+    if (!row_cells || !ensure_row_render_info(p->cols)) return;
     if (app.render_glyphs_cap < p->cols) {
         cairo_glyph_t *tmp = realloc(app.render_glyphs, sizeof(cairo_glyph_t) * (size_t)p->cols);
         if (!tmp) return;
@@ -2074,6 +2138,8 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
     }
 
     cairo_glyph_t *glyphs = app.render_glyphs;
+    double *row_colors = app.render_row_colors;
+    uint8_t *row_flags = app.render_row_flags;
 
     int s_line = 0, s_col = 0, e_line = 0, e_col = 0;
     if (p->sel_active) {
@@ -2121,6 +2187,11 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
             get_cell_colors(cell, default_fg_r, default_fg_g, default_fg_b, bg_r, bg_g, bg_b,
                             &cr, &cg, &cb, &cbg_r, &cbg_g, &cbg_b, &has_bg);
 
+            double *rc = row_colors + (size_t)col * 6;
+            rc[0] = cr; rc[1] = cg; rc[2] = cb;
+            rc[3] = cbg_r; rc[4] = cbg_g; rc[5] = cbg_b;
+            row_flags[col] = (uint8_t)((selected ? 1 : 0) | (has_bg ? 2 : 0) | (cell_w == 2 ? 4 : 0));
+
             if (selected || has_bg) {
                 double er = selected ? default_fg_r : cbg_r;
                 double eg = selected ? default_fg_g : cbg_g;
@@ -2159,18 +2230,19 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
 
         for (int col = 0; col < p->cols; col++) {
             const VTermScreenCell *cell = &row_cells[col];
-            int cell_w = get_cell_width(cell);
+            uint8_t rf = row_flags[col];
+            int cell_w = (rf & 4) ? 2 : 1;
             int has_char = (cell->chars[0] && cell->chars[0] != ' ' && cell->chars[0] != (uint32_t)-1);
             if (!has_char) {
                 if (cell_w == 2) col++;
                 continue;
             }
 
-            int selected = is_cell_selected(p, abs_line, col, s_line, s_col, e_line, e_col);
-            double cr, cg, cb, cbg_r, cbg_g, cbg_b;
-            int has_bg = 0;
-            get_cell_colors(cell, default_fg_r, default_fg_g, default_fg_b, bg_r, bg_g, bg_b,
-                            &cr, &cg, &cb, &cbg_r, &cbg_g, &cbg_b, &has_bg);
+            int selected = (rf & 1) != 0;
+            int has_bg = (rf & 2) != 0;
+            const double *rc = row_colors + (size_t)col * 6;
+            double cr = rc[0], cg = rc[1], cb = rc[2];
+            double cbg_r = rc[3], cbg_g = rc[4], cbg_b = rc[5];
 
             double fg_r, fg_g, fg_b;
             if (selected) {
@@ -2255,14 +2327,12 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
                 const VTermScreenCell *cell = &row_cells[col];
                 int cell_w = get_cell_width(cell);
                 if (cell->attrs.underline != 0) {
-                    int selected = is_cell_selected(p, abs_line, col, s_line, s_col, e_line, e_col);
-                    double cr, cg, cb, cbg_r, cbg_g, cbg_b;
-                    int has_bg = 0;
-                    get_cell_colors(cell, default_fg_r, default_fg_g, default_fg_b, bg_r, bg_g, bg_b,
-                                    &cr, &cg, &cb, &cbg_r, &cbg_g, &cbg_b, &has_bg);
-                    double er = selected ? bg_r : cr;
-                    double eg = selected ? bg_g : cg;
-                    double eb = selected ? bg_b : cb;
+                    uint8_t rf = row_flags[col];
+                    int selected = (rf & 1) != 0;
+                    const double *rc = row_colors + (size_t)col * 6;
+                    double er = selected ? bg_r : rc[0];
+                    double eg = selected ? bg_g : rc[1];
+                    double eb = selected ? bg_b : rc[2];
                     if (ul_start >= 0 && er == ul_r && eg == ul_g && eb == ul_b) {
                         ul_cols += cell_w;
                     } else {
@@ -2466,13 +2536,13 @@ static void render(void) {
     sync_size_and_buffer();
     if (!app.cr || !app.buffer || !app.pango_layout) return;
 
-    double bg_r = ((app.bg_color >> 16) & 0xFF) / 255.0;
-    double bg_g = ((app.bg_color >> 8) & 0xFF) / 255.0;
-    double bg_b = (app.bg_color & 0xFF) / 255.0;
+    double bg_r = app.bg_rgb[0];
+    double bg_g = app.bg_rgb[1];
+    double bg_b = app.bg_rgb[2];
 
-    double default_fg_r = ((app.fg_color >> 16) & 0xFF) / 255.0;
-    double default_fg_g = ((app.fg_color >> 8) & 0xFF) / 255.0;
-    double default_fg_b = (app.fg_color & 0xFF) / 255.0;
+    double default_fg_r = app.fg_rgb[0];
+    double default_fg_g = app.fg_rgb[1];
+    double default_fg_b = app.fg_rgb[2];
 
     cairo_save(app.cr);
     cairo_set_operator(app.cr, CAIRO_OPERATOR_SOURCE);
@@ -3025,6 +3095,13 @@ static void keyboard_keymap(void *data, struct wl_keyboard *kb, uint32_t format,
     close(fd);
     if (app.xkb_keymap) {
         app.xkb_state = xkb_state_new(app.xkb_keymap);
+        app.mod_ctrl_idx = xkb_keymap_mod_get_index(app.xkb_keymap, XKB_MOD_NAME_CTRL);
+        app.mod_alt_idx = xkb_keymap_mod_get_index(app.xkb_keymap, XKB_MOD_NAME_ALT);
+        app.mod_shift_idx = xkb_keymap_mod_get_index(app.xkb_keymap, XKB_MOD_NAME_SHIFT);
+    } else {
+        app.mod_ctrl_idx = XKB_MOD_INVALID;
+        app.mod_alt_idx = XKB_MOD_INVALID;
+        app.mod_shift_idx = XKB_MOD_INVALID;
     }
 }
 
@@ -3103,13 +3180,9 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
 
     if (state == WL_KEYBOARD_KEY_STATE_PRESSED && app.xkb_state && app.xkb_keymap) {
         uint32_t mods = xkb_state_serialize_mods(app.xkb_state, XKB_STATE_MODS_DEPRESSED | XKB_STATE_MODS_LATCHED | XKB_STATE_MODS_EFFECTIVE);
-        xkb_mod_index_t ctrl_idx = xkb_keymap_mod_get_index(app.xkb_keymap, XKB_MOD_NAME_CTRL);
-        xkb_mod_index_t alt_idx = xkb_keymap_mod_get_index(app.xkb_keymap, XKB_MOD_NAME_ALT);
-        xkb_mod_index_t shift_idx = xkb_keymap_mod_get_index(app.xkb_keymap, XKB_MOD_NAME_SHIFT);
-
-        int ctrl = (ctrl_idx != XKB_MOD_INVALID && (mods & (1 << ctrl_idx))) ? 1 : 0;
-        int alt = (alt_idx != XKB_MOD_INVALID && (mods & (1 << alt_idx))) ? 1 : 0;
-        int shift = (shift_idx != XKB_MOD_INVALID && (mods & (1 << shift_idx))) ? 1 : 0;
+        int ctrl = (app.mod_ctrl_idx != XKB_MOD_INVALID && (mods & (1 << app.mod_ctrl_idx))) ? 1 : 0;
+        int alt = (app.mod_alt_idx != XKB_MOD_INVALID && (mods & (1 << app.mod_alt_idx))) ? 1 : 0;
+        int shift = (app.mod_shift_idx != XKB_MOD_INVALID && (mods & (1 << app.mod_shift_idx))) ? 1 : 0;
 
         xkb_keysym_t sym = xkb_state_key_get_one_sym(app.xkb_state, keycode);
         if (sym == XKB_KEY_Shift_L || sym == XKB_KEY_Shift_R || sym == XKB_KEY_Control_L || sym == XKB_KEY_Control_R ||
@@ -3315,12 +3388,9 @@ static void keyboard_modifiers(void *d, struct wl_keyboard *k, uint32_t serial, 
     if (app.xkb_state && app.xkb_keymap) {
         xkb_state_update_mask(app.xkb_state, md, ml, mk, 0, 0, g);
         uint32_t mods = xkb_state_serialize_mods(app.xkb_state, XKB_STATE_MODS_DEPRESSED | XKB_STATE_MODS_LATCHED | XKB_STATE_MODS_EFFECTIVE);
-        xkb_mod_index_t ctrl_idx = xkb_keymap_mod_get_index(app.xkb_keymap, XKB_MOD_NAME_CTRL);
-        xkb_mod_index_t alt_idx = xkb_keymap_mod_get_index(app.xkb_keymap, XKB_MOD_NAME_ALT);
-        xkb_mod_index_t shift_idx = xkb_keymap_mod_get_index(app.xkb_keymap, XKB_MOD_NAME_SHIFT);
-        app.ctrl_pressed = (ctrl_idx != XKB_MOD_INVALID && (mods & (1 << ctrl_idx))) ? 1 : 0;
-        app.alt_pressed = (alt_idx != XKB_MOD_INVALID && (mods & (1 << alt_idx))) ? 1 : 0;
-        app.shift_pressed = (shift_idx != XKB_MOD_INVALID && (mods & (1 << shift_idx))) ? 1 : 0;
+        app.ctrl_pressed = (app.mod_ctrl_idx != XKB_MOD_INVALID && (mods & (1 << app.mod_ctrl_idx))) ? 1 : 0;
+        app.alt_pressed = (app.mod_alt_idx != XKB_MOD_INVALID && (mods & (1 << app.mod_alt_idx))) ? 1 : 0;
+        app.shift_pressed = (app.mod_shift_idx != XKB_MOD_INVALID && (mods & (1 << app.mod_shift_idx))) ? 1 : 0;
     }
 }
 
@@ -3575,9 +3645,12 @@ int main(int argc, char *argv[]) {
         }
 
         Node *all_leaves[MAX_PANES];
+        int leaf_tab_idx[MAX_PANES];
         int nleaves = 0;
         for (int ti = 0; ti < app.num_tabs && nleaves < MAX_PANES; ti++) {
+            int prev_n = nleaves;
             collect_tab_leaves(app.tabs[ti]->root, all_leaves, &nleaves, MAX_PANES);
+            for (int k = prev_n; k < nleaves; k++) leaf_tab_idx[k] = ti;
         }
 
         FD_ZERO(&fds);
@@ -3631,16 +3704,8 @@ int main(int argc, char *argv[]) {
 
         for (int i = nleaves - 1; i >= 0; i--) {
             Node *leaf_ptr = all_leaves[i];
-            int cur_ti = -1;
-            for (int ti = 0; ti < app.num_tabs && cur_ti < 0; ti++) {
-                Node *cur_leaves[MAX_PANES];
-                int cur_cnt = 0;
-                collect_tab_leaves(app.tabs[ti]->root, cur_leaves, &cur_cnt, MAX_PANES);
-                for (int k = 0; k < cur_cnt; k++) {
-                    if (cur_leaves[k] == leaf_ptr) { cur_ti = ti; break; }
-                }
-            }
-            if (cur_ti < 0 || !leaf_ptr->pane) continue;
+            int cur_ti = leaf_tab_idx[i];
+            if (cur_ti < 0 || cur_ti >= app.num_tabs || !leaf_ptr->pane) continue;
             Pane *p = leaf_ptr->pane;
             if (p->pty_master < 0 || p->pty_master >= FD_SETSIZE) continue;
             if (!FD_ISSET(p->pty_master, &fds)) continue;
@@ -3715,6 +3780,8 @@ int main(int argc, char *argv[]) {
     free(app.sb_encode_buf);
     free(app.render_row_cells);
     free(app.render_glyphs);
+    free(app.render_row_colors);
+    free(app.render_row_flags);
     free(app.clipboard_text);
     free(app.execute_cmd);
     free(app.font_family);

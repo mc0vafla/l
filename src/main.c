@@ -218,6 +218,7 @@ typedef struct {
     int padding_y;
     char *shell;
     char *execute_cmd;
+    char **execute_argv;
     double palette[16][3];
     double palette256[256][3];
     double byte_to_double[256];
@@ -1412,7 +1413,7 @@ static void resize_pane_pty(Pane *p) {
     ioctl(p->pty_master, TIOCSWINSZ, &ws);
 }
 
-static Pane *create_pane(int px, int py, int pw, int ph, const char *cwd, const char *cmd) {
+static Pane *create_pane(int px, int py, int pw, int ph, const char *cwd, const char *cmd, char *const exec_argv[]) {
     if (pw < 1) pw = 1;
     if (ph < 1) ph = 1;
 
@@ -1495,7 +1496,10 @@ static Pane *create_pane(int px, int py, int pw, int ph, const char *cwd, const 
         setenv("TERM", "xterm-256color", 1);
         signal(SIGCHLD, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
-        if (cmd) {
+        if (exec_argv && exec_argv[0]) {
+            execvp(exec_argv[0], exec_argv);
+            _exit(127);
+        } else if (cmd) {
             execlp(sh, sh, "-c", cmd, NULL);
             execlp("/bin/sh", "sh", "-c", cmd, NULL);
         } else {
@@ -1667,7 +1671,7 @@ static Node *find_divider_at(Node *node, double mx, double my) {
     return find_divider_at(node->right, mx, my);
 }
 
-static int create_tab(const char *cwd, const char *cmd) {
+static int create_tab(const char *cwd, const char *cmd, char *const exec_argv[]) {
     if (app.num_tabs >= MAX_TABS) return -1;
 
     int ws_x = app.padding_x;
@@ -1677,7 +1681,7 @@ static int create_tab(const char *cwd, const char *cmd) {
     if (ws_w < 16) ws_w = 16;
     if (ws_h < 16) ws_h = 16;
 
-    Pane *p = create_pane(ws_x, ws_y, ws_w, ws_h, cwd ? cwd : app.initial_cwd, cmd);
+    Pane *p = create_pane(ws_x, ws_y, ws_w, ws_h, cwd ? cwd : app.initial_cwd, cmd, exec_argv);
     if (!p) return -1;
 
     Node *leaf = calloc(1, sizeof(Node));
@@ -1743,7 +1747,7 @@ static void split_active_pane(int vertical) {
     char cwd[PATH_MAX];
     get_pane_cwd(cur->pane, cwd, sizeof(cwd));
 
-    Pane *np = create_pane(cur->px, cur->py, cur->pw, cur->ph, cwd, NULL);
+    Pane *np = create_pane(cur->px, cur->py, cur->pw, cur->ph, cwd, NULL, NULL);
     if (!np) return;
 
     Node *new_leaf = calloc(1, sizeof(Node));
@@ -3131,7 +3135,7 @@ static int handle_prefix_command(xkb_keysym_t sym, int ctrl, char utf8_ch) {
     if (cmd == KEY_NEW_TAB) {
         char cwd[PATH_MAX];
         get_pane_cwd(ap, cwd, sizeof(cwd));
-        (void)create_tab(cwd, NULL);
+        (void)create_tab(cwd, NULL, NULL);
     } else if (cmd == KEY_NEXT_TAB) {
         if (app.num_tabs > 1) {
             app.active_tab = (app.active_tab + 1) % app.num_tabs;
@@ -3500,23 +3504,48 @@ static char *join_args(const char *first, int argc, char *argv[], int start_idx)
 int main(int argc, char *argv[]) {
     int opt;
     const char *cmd_first = NULL;
-    int has_cmd_opt = 0;
+    int has_c_opt = 0;
+    int has_e_opt = 0;
     while ((opt = getopt(argc, argv, "+c:e:")) != -1) {
         switch (opt) {
             case 'c':
+                cmd_first = optarg;
+                has_c_opt = 1;
+                break;
             case 'e':
                 cmd_first = optarg;
-                has_cmd_opt = 1;
+                has_e_opt = 1;
                 break;
             default:
-                fprintf(stderr, "Usage: %s [-c command] [-e command] [command [args...]]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [-c command] [-e command [args...]] [command [args...]]\n", argv[0]);
                 exit(EXIT_FAILURE);
         }
-        if (has_cmd_opt) break;
+        if (has_c_opt || has_e_opt) break;
     }
 
-    if (has_cmd_opt || optind < argc) {
+    if (has_c_opt) {
         app.execute_cmd = join_args(cmd_first, argc, argv, optind);
+    } else if (has_e_opt && optind < argc) {
+        int n = 1 + (argc - optind);
+        app.execute_argv = calloc((size_t)(n + 1), sizeof(char *));
+        if (app.execute_argv) {
+            app.execute_argv[0] = (char *)cmd_first;
+            for (int i = optind; i < argc; i++) {
+                app.execute_argv[1 + (i - optind)] = argv[i];
+            }
+            app.execute_argv[n] = NULL;
+        }
+    } else if (has_e_opt) {
+        app.execute_cmd = join_args(cmd_first, argc, argv, optind);
+    } else if (optind < argc) {
+        int n = argc - optind;
+        app.execute_argv = calloc((size_t)(n + 1), sizeof(char *));
+        if (app.execute_argv) {
+            for (int i = optind; i < argc; i++) {
+                app.execute_argv[i - optind] = argv[i];
+            }
+            app.execute_argv[n] = NULL;
+        }
     }
 
     if (!getcwd(app.initial_cwd, sizeof(app.initial_cwd))) {
@@ -3579,7 +3608,7 @@ int main(int argc, char *argv[]) {
     while (!app.configured) wl_display_dispatch(app.display);
 
     sync_size_and_buffer();
-    if (create_tab(app.initial_cwd, app.execute_cmd) < 0) {
+    if (create_tab(app.initial_cwd, app.execute_cmd, app.execute_argv) < 0) {
         fprintf(stderr, "Error: failed to create initial tab\n");
         return 1;
     }
@@ -3784,6 +3813,7 @@ int main(int argc, char *argv[]) {
     free(app.render_row_flags);
     free(app.clipboard_text);
     free(app.execute_cmd);
+    free(app.execute_argv);
     free(app.font_family);
     free(app.font_name);
     free(app.shell);

@@ -3109,7 +3109,45 @@ static void keyboard_keymap(void *data, struct wl_keyboard *kb, uint32_t format,
     }
 }
 
-static int handle_prefix_command(xkb_keysym_t sym, int ctrl, char utf8_ch) {
+static xkb_keysym_t get_latin_sym(uint32_t keycode, int shift) {
+    if (!app.xkb_keymap) return XKB_KEY_NoSymbol;
+    xkb_layout_index_t num_layouts = xkb_keymap_num_layouts(app.xkb_keymap);
+    for (xkb_layout_index_t g = 0; g < num_layouts; g++) {
+        const xkb_keysym_t *syms = NULL;
+        int n = xkb_keymap_key_get_syms_by_level(app.xkb_keymap, keycode, g, shift ? 1 : 0, &syms);
+        if (n > 0 && syms && syms[0] >= 0x20 && syms[0] <= 0x7e) {
+            return syms[0];
+        }
+        if (shift) {
+            n = xkb_keymap_key_get_syms_by_level(app.xkb_keymap, keycode, g, 0, &syms);
+            if (n > 0 && syms && syms[0] >= 0x20 && syms[0] <= 0x7e) {
+                return syms[0];
+            }
+        }
+    }
+    return XKB_KEY_NoSymbol;
+}
+
+static int ctrl_sym_to_byte(xkb_keysym_t sym, char *out) {
+    xkb_keysym_t lo = xkb_keysym_to_lower(sym);
+    if (lo >= 'a' && lo <= 'z') {
+        *out = (char)(lo - 'a' + 1);
+        return 1;
+    }
+    if (sym == '@' || sym == ' ') {
+        *out = 0x00;
+        return 1;
+    }
+    if (sym == '[') { *out = 0x1b; return 1; }
+    if (sym == '\\') { *out = 0x1c; return 1; }
+    if (sym == ']') { *out = 0x1d; return 1; }
+    if (sym == '^' || sym == '6') { *out = 0x1e; return 1; }
+    if (sym == '_' || sym == '/') { *out = 0x1f; return 1; }
+    if (sym == '?') { *out = 0x7f; return 1; }
+    return 0;
+}
+
+static int handle_prefix_command(xkb_keysym_t sym, xkb_keysym_t latin_sym, int ctrl, char utf8_ch) {
     app.prefix_mode = 0;
     app.needs_render = 1;
 
@@ -3118,13 +3156,15 @@ static int handle_prefix_command(xkb_keysym_t sym, int ctrl, char utf8_ch) {
     if (sym == XKB_KEY_Escape) {
         return 1;
     }
-    if (ctrl && (sym == XKB_KEY_s || sym == XKB_KEY_S || sym == XKB_KEY_Cyrillic_yeru || sym == XKB_KEY_Cyrillic_YERU)) {
+    xkb_keysym_t eff_sym = (sym >= 0x20 && sym <= 0x7e) ? sym : ((latin_sym != XKB_KEY_NoSymbol) ? latin_sym : sym);
+    xkb_keysym_t eff_lo = xkb_keysym_to_lower(eff_sym);
+    if (ctrl && (eff_lo == XKB_KEY_s || sym == XKB_KEY_Cyrillic_yeru || sym == XKB_KEY_Cyrillic_YERU)) {
         if (ap) pty_write_fd(ap->pty_master, "\x13", 1);
         return 1;
     }
 
-    char cmd = (char)tolower((unsigned char)utf8_ch);
-    if (sym == XKB_KEY_c || sym == XKB_KEY_C || sym == XKB_KEY_Cyrillic_es || sym == XKB_KEY_Cyrillic_ES) cmd = KEY_NEW_TAB;
+    char cmd = (eff_lo >= '0' && eff_lo <= '9') ? (char)eff_lo : (char)tolower((unsigned char)utf8_ch);
+    if (eff_lo == XKB_KEY_c || sym == XKB_KEY_Cyrillic_es || sym == XKB_KEY_Cyrillic_ES) cmd = KEY_NEW_TAB;
     else if (sym == XKB_KEY_n || sym == XKB_KEY_N || sym == XKB_KEY_Cyrillic_te || sym == XKB_KEY_Cyrillic_TE) cmd = KEY_NEXT_TAB;
     else if (sym == XKB_KEY_p || sym == XKB_KEY_P || sym == XKB_KEY_Cyrillic_ze || sym == XKB_KEY_Cyrillic_ZE) cmd = KEY_PREV_TAB;
     else if (sym == XKB_KEY_x || sym == XKB_KEY_X || sym == XKB_KEY_Cyrillic_che || sym == XKB_KEY_Cyrillic_CHE) cmd = KEY_CLOSE;
@@ -3191,11 +3231,14 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         xkb_keysym_t sym = xkb_state_key_get_one_sym(app.xkb_state, keycode);
         if (sym == XKB_KEY_Shift_L || sym == XKB_KEY_Shift_R || sym == XKB_KEY_Control_L || sym == XKB_KEY_Control_R ||
             sym == XKB_KEY_Alt_L || sym == XKB_KEY_Alt_R || sym == XKB_KEY_Super_L || sym == XKB_KEY_Super_R) return;
+        xkb_keysym_t latin_sym = (sym >= 0x20 && sym <= 0x7e) ? sym : get_latin_sym(keycode, shift);
+        xkb_keysym_t bind_sym = xkb_keysym_to_lower(sym);
+        xkb_keysym_t latin_lo = (latin_sym != XKB_KEY_NoSymbol) ? xkb_keysym_to_lower(latin_sym) : XKB_KEY_NoSymbol;
 
         Pane *ap = active_pane();
 
         if (ctrl && shift && !alt &&
-            (sym == XKB_KEY_c || sym == XKB_KEY_C ||
+            (bind_sym == XKB_KEY_c || latin_lo == XKB_KEY_c ||
              sym == XKB_KEY_Cyrillic_es || sym == XKB_KEY_Cyrillic_ES)) {
             Pane *cp = (app.sel_pane && app.sel_pane->sel_active) ? app.sel_pane : ap;
             if (cp && cp->sel_active) {
@@ -3207,14 +3250,14 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         if (app.prefix_mode) {
             char tmp[16] = {0};
             xkb_state_key_get_utf8(app.xkb_state, keycode, tmp, sizeof(tmp));
-            handle_prefix_command(sym, ctrl, tmp[0]);
+            handle_prefix_command(sym, latin_sym, ctrl, tmp[0]);
             app.held_keycode = 0;
             app.held_bytes_len = 0;
             return;
         }
 
         if (ctrl && !alt && !shift &&
-            (sym == XKB_KEY_s || sym == XKB_KEY_S ||
+            (bind_sym == XKB_KEY_s || latin_lo == XKB_KEY_s ||
              sym == XKB_KEY_Cyrillic_yeru || sym == XKB_KEY_Cyrillic_YERU)) {
             app.prefix_mode = 1;
             app.needs_render = 1;
@@ -3223,9 +3266,9 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
             return;
         }
 
-        xkb_keysym_t check_sym = xkb_keysym_to_lower(sym);
         for (int i = 0; i < app.binds_count; i++) {
-            if (xkb_keysym_to_lower(app.binds[i].sym) == check_sym &&
+            xkb_keysym_t cfg_sym = xkb_keysym_to_lower(app.binds[i].sym);
+            if ((cfg_sym == bind_sym || (latin_lo != XKB_KEY_NoSymbol && cfg_sym == latin_lo)) &&
                 app.binds[i].need_ctrl == ctrl && app.binds[i].need_shift == shift && app.binds[i].need_alt == alt) {
                 if (app.active_bind_keycode == keycode) return;
                 app.active_bind_keycode = keycode;
@@ -3277,7 +3320,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         }
 
         if (ctrl && !alt && !shift &&
-            (sym == XKB_KEY_l || sym == XKB_KEY_L ||
+            (bind_sym == XKB_KEY_l || latin_lo == XKB_KEY_l ||
              sym == XKB_KEY_Cyrillic_de || sym == XKB_KEY_Cyrillic_DE) &&
             !ap->is_altscreen) {
             clear_pane_history(ap);
@@ -3285,7 +3328,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
             return;
         }
 
-        if (ctrl && !alt && !shift && (sym == XKB_KEY_c || sym == XKB_KEY_C)) {
+        if (ctrl && !alt && !shift && (bind_sym == XKB_KEY_c || latin_lo == XKB_KEY_c || sym == XKB_KEY_Cyrillic_es || sym == XKB_KEY_Cyrillic_ES)) {
             if (app.sel_pane) {
                 app.sel_pane->sel_active = 0;
                 app.sel_pane->sel_dragging = 0;
@@ -3333,6 +3376,15 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
         } else if (sym == XKB_KEY_Left) {
             if (ctrl) { memcpy(buf, "\033[1;5D", 6); len = 6; }
             else { memcpy(buf, "\033[D", 3); len = 3; }
+        } else if (ctrl && !alt && latin_sym != XKB_KEY_NoSymbol && ctrl_sym_to_byte(latin_sym, &buf[0])) {
+            len = 1;
+        } else if (ctrl && alt && latin_sym != XKB_KEY_NoSymbol && ctrl_sym_to_byte(latin_sym, &buf[1])) {
+            buf[0] = '\033';
+            len = 2;
+        } else if (alt && !ctrl && sym > 0x7f && latin_sym >= 0x20 && latin_sym <= 0x7e) {
+            buf[0] = '\033';
+            buf[1] = (char)latin_sym;
+            len = 2;
         } else {
             len = xkb_state_key_get_utf8(app.xkb_state, keycode, buf, sizeof(buf));
         }
@@ -3344,7 +3396,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
                 app.sel_pane = NULL;
                 app.needs_render = 1;
             }
-            if (alt && len < (int)sizeof(buf) - 1) {
+            if (alt && buf[0] != '\033' && len < (int)sizeof(buf) - 1) {
                 memmove(buf + 1, buf, (size_t)len);
                 buf[0] = '\033';
                 len++;

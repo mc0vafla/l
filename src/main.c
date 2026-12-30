@@ -247,6 +247,7 @@ typedef struct {
     int middle_drag_start_offset;
     Pane *middle_drag_pane;
     Pane *dragging_sb_pane;
+    double sb_drag_grab_offset;
     Pane *hovered_sb_pane;
     Pane *sel_pane;
     Node *dragging_split;
@@ -2904,6 +2905,20 @@ static void pointer_handle_leave(void *data, struct wl_pointer *pointer, uint32_
     }
 }
 
+static void scrollbar_metrics(const Pane *p, double *out_content_h, double *out_thumb_h, double *out_thumb_y) {
+    double content_height = (double)(p->rows * app.font_height);
+    if (content_height < 0.0) content_height = 0.0;
+    double total_lines = (double)(p->rows + p->scrollback_count);
+    double thumb_height = total_lines > 0.0 ? ((double)p->rows / total_lines * content_height) : content_height;
+    if (thumb_height < 20.0) thumb_height = 20.0;
+    if (thumb_height > content_height) thumb_height = content_height;
+    double scroll_ratio = p->scrollback_count > 0 ? ((double)p->scrollback_offset / (double)p->scrollback_count) : 0.0;
+    double thumb_y = (content_height - thumb_height) * (1.0 - scroll_ratio);
+    if (out_content_h) *out_content_h = content_height;
+    if (out_thumb_h) *out_thumb_h = thumb_height;
+    if (out_thumb_y) *out_thumb_y = thumb_y;
+}
+
 static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
     (void)data; (void)pointer;
     app.mouse_x = wl_fixed_to_double(sx);
@@ -2987,17 +3002,21 @@ static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32
     if (app.dragging_sb_pane) {
         Pane *dp = app.dragging_sb_pane;
         if (!dp->is_altscreen && dp->scrollback_count > 0) {
-            double content_height = (double)(dp->rows * app.font_height);
-            double rel_y = app.mouse_y - dp->py;
-            if (rel_y < 0) rel_y = 0;
-            if (rel_y > content_height) rel_y = content_height;
-            int new_offset = (int)((1.0 - (rel_y / content_height)) * (double)dp->scrollback_count);
-            if (new_offset < 0) new_offset = 0;
-            if (new_offset > dp->scrollback_count) new_offset = dp->scrollback_count;
-            if (new_offset != dp->scrollback_offset) {
-                dp->scrollback_offset = new_offset;
-                pane_mark_all_dirty(dp);
-                app.needs_render = 1;
+            double content_height, thumb_height, thumb_y;
+            scrollbar_metrics(dp, &content_height, &thumb_height, &thumb_y);
+            double track_space = content_height - thumb_height;
+            if (track_space > 0.0) {
+                double new_thumb_y = (app.mouse_y - (double)dp->py) - app.sb_drag_grab_offset;
+                if (new_thumb_y < 0.0) new_thumb_y = 0.0;
+                if (new_thumb_y > track_space) new_thumb_y = track_space;
+                int new_offset = (int)((1.0 - (new_thumb_y / track_space)) * (double)dp->scrollback_count + 0.5);
+                if (new_offset < 0) new_offset = 0;
+                if (new_offset > dp->scrollback_count) new_offset = dp->scrollback_count;
+                if (new_offset != dp->scrollback_offset) {
+                    dp->scrollback_offset = new_offset;
+                    pane_mark_all_dirty(dp);
+                    app.needs_render = 1;
+                }
             }
         }
         return;
@@ -3114,19 +3133,32 @@ static void pointer_handle_button(void *data, struct wl_pointer *pointer, uint32
 
             if (!p->is_altscreen && p->scrollback_count > 0 && p->pw > SCROLLBAR_WIDTH + 16 &&
                 app.mouse_x >= (double)(p->px + p->pw) - SCROLLBAR_WIDTH - 10) {
-                app.dragging_sb_pane = p;
-                double content_height = (double)(p->rows * app.font_height);
-                double rel_y = app.mouse_y - p->py;
-                if (rel_y < 0) rel_y = 0;
-                if (rel_y > content_height) rel_y = content_height;
-                int new_offset = (int)((1.0 - (rel_y / content_height)) * (double)p->scrollback_count);
-                if (new_offset < 0) new_offset = 0;
-                if (new_offset > p->scrollback_count) new_offset = p->scrollback_count;
-                if (new_offset != p->scrollback_offset) {
-                    p->scrollback_offset = new_offset;
+                double content_height, thumb_height, thumb_y;
+                scrollbar_metrics(p, &content_height, &thumb_height, &thumb_y);
+                double rel_y = app.mouse_y - (double)p->py;
+                if (rel_y >= 0.0 && rel_y <= content_height) {
+                    app.dragging_sb_pane = p;
+                    if (rel_y >= thumb_y && rel_y <= thumb_y + thumb_height) {
+                        app.sb_drag_grab_offset = rel_y - thumb_y;
+                    } else {
+                        app.sb_drag_grab_offset = thumb_height * 0.5;
+                        double track_space = content_height - thumb_height;
+                        if (track_space > 0.0) {
+                            double new_thumb_y = rel_y - app.sb_drag_grab_offset;
+                            if (new_thumb_y < 0.0) new_thumb_y = 0.0;
+                            if (new_thumb_y > track_space) new_thumb_y = track_space;
+                            int new_offset = (int)((1.0 - (new_thumb_y / track_space)) * (double)p->scrollback_count + 0.5);
+                            if (new_offset < 0) new_offset = 0;
+                            if (new_offset > p->scrollback_count) new_offset = p->scrollback_count;
+                            if (new_offset != p->scrollback_offset) {
+                                p->scrollback_offset = new_offset;
+                                pane_mark_all_dirty(p);
+                            }
+                        }
+                    }
+                    app.needs_render = 1;
+                    return;
                 }
-                app.needs_render = 1;
-                return;
             }
 
             if (app.alt_pressed) {

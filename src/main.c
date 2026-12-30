@@ -121,6 +121,11 @@ typedef struct {
     pid_t cached_fg_pid;
     long long cached_title_ms;
     char cached_title[TAB_TITLE_LEN];
+    uint8_t *dirty_rows;
+    int dirty_rows_cap;
+    int full_redraw;
+    VTermPos last_cursor_pos;
+    int last_cursor_valid;
 } Pane;
 
 typedef enum {
@@ -230,6 +235,8 @@ typedef struct {
 
     int configured;
     int needs_render;
+    int full_redraw;
+    int tabbar_dirty;
     int running;
 
     double mouse_x, mouse_y;
@@ -284,6 +291,7 @@ static void update_font(void);
 static void update_cursor_shape(uint32_t serial);
 static const struct wl_callback_listener frame_listener;
 static void clear_pane_history(Pane *p);
+static void pane_mark_all_dirty(Pane *p);
 static void layout_all_tabs(void);
 
 static const double default_palette[16][3] = {
@@ -939,6 +947,8 @@ static void clear_pane_history(Pane *p) {
     p->sel_dragging = 0;
     if (app.sel_pane == p) app.sel_pane = NULL;
     if (p->vtscreen) vterm_screen_reset(p->vtscreen, 1);
+    pane_mark_all_dirty(p);
+    app.full_redraw = 1;
     trim_heap_memory();
     refresh_ui();
 }
@@ -1129,16 +1139,64 @@ static void load_config(void) {
     free(buf);
 }
 
+static void pane_ensure_dirty(Pane *p) {
+    if (!p || p->rows <= 0) return;
+    if (p->dirty_rows_cap < p->rows) {
+        uint8_t *tmp = realloc(p->dirty_rows, (size_t)p->rows);
+        if (!tmp) return;
+        p->dirty_rows = tmp;
+        p->dirty_rows_cap = p->rows;
+        memset(p->dirty_rows, 1, (size_t)p->rows);
+        p->full_redraw = 1;
+    }
+}
+
+static void pane_mark_all_dirty(Pane *p) {
+    if (!p) return;
+    pane_ensure_dirty(p);
+    if (p->dirty_rows && p->dirty_rows_cap >= p->rows) {
+        memset(p->dirty_rows, 1, (size_t)p->rows);
+    }
+    p->full_redraw = 1;
+}
+
+static void pane_mark_row_dirty(Pane *p, int row) {
+    if (!p || row < 0 || row >= p->rows) return;
+    pane_ensure_dirty(p);
+    if (p->dirty_rows && row < p->dirty_rows_cap) {
+        p->dirty_rows[row] = 1;
+    }
+}
+
+static void pane_mark_rect_dirty(Pane *p, int start_row, int end_row) {
+    if (!p || p->rows <= 0) return;
+    if (start_row < 0) start_row = 0;
+    if (end_row > p->rows) end_row = p->rows;
+    if (start_row >= end_row) return;
+    pane_ensure_dirty(p);
+    if (p->dirty_rows && end_row <= p->dirty_rows_cap) {
+        memset(p->dirty_rows + start_row, 1, (size_t)(end_row - start_row));
+    }
+}
+
 static int term_damage(VTermRect rect, void *user) {
-    (void)rect;
     Pane *p = (Pane *)user;
+    if (!p) return 1;
+    if (p->scrollback_offset == 0) {
+        pane_mark_rect_dirty(p, rect.start_row, rect.end_row);
+    }
     if (pane_in_active_tab(p)) app.needs_render = 1;
     return 1;
 }
 
 static int term_movecursor(VTermPos pos, VTermPos oldpos, int visible, void *user) {
-    (void)pos; (void)oldpos; (void)visible;
+    (void)visible;
     Pane *p = (Pane *)user;
+    if (!p) return 1;
+    if (p->scrollback_offset == 0) {
+        pane_mark_row_dirty(p, oldpos.row);
+        pane_mark_row_dirty(p, pos.row);
+    }
     if (pane_in_active_tab(p)) app.needs_render = 1;
     return 1;
 }
@@ -1148,6 +1206,7 @@ static int term_settermprop(VTermProp prop, VTermValue *val, void *user) {
     if (!p) return 0;
     if (prop == VTERM_PROP_CURSORSHAPE) {
         p->cursor_shape = (val->number >= 3) ? 2 : (val->number == 2 ? 1 : 0);
+        if (p->last_cursor_valid) pane_mark_row_dirty(p, p->last_cursor_pos.row);
         if (pane_in_active_tab(p)) app.needs_render = 1;
         return 1;
     }
@@ -1157,7 +1216,11 @@ static int term_settermprop(VTermProp prop, VTermValue *val, void *user) {
         p->sel_active = 0;
         p->sel_dragging = 0;
         if (app.sel_pane == p) app.sel_pane = NULL;
-        if (pane_in_active_tab(p)) app.needs_render = 1;
+        pane_mark_all_dirty(p);
+        if (pane_in_active_tab(p)) {
+            app.full_redraw = 1;
+            app.needs_render = 1;
+        }
         return 1;
     }
     if (prop == VTERM_PROP_MOUSE) {
@@ -1366,6 +1429,7 @@ static int term_sb_pushline(int cols, const VTermScreenCell *cells, void *user) 
         if (p->scrollback_offset > p->scrollback_count) {
             p->scrollback_offset = p->scrollback_count;
         }
+        pane_mark_all_dirty(p);
     }
     return 1;
 }
@@ -1515,6 +1579,7 @@ static Pane *create_pane(int px, int py, int pw, int ph, const char *cwd, const 
         fcntl(p->pty_master, F_SETFL, pty_flags | O_NONBLOCK);
     }
 
+    pane_mark_all_dirty(p);
     return p;
 }
 
@@ -1531,6 +1596,7 @@ static void free_pane(Pane *p) {
         waitpid(p->pid, NULL, WNOHANG);
     }
     free_pane_scrollback(p);
+    free(p->dirty_rows);
     if (p->vterm) vterm_free(p->vterm);
     free(p);
 }
@@ -1605,6 +1671,7 @@ static void layout_all_tabs(void) {
     for (int i = 0; i < app.num_tabs; i++) {
         layout_node(app.tabs[i]->root, ws_x, ws_y, ws_w, ws_h);
     }
+    app.full_redraw = 1;
     app.needs_render = 1;
 }
 
@@ -1706,6 +1773,7 @@ static int create_tab(const char *cwd, const char *cmd, char *const exec_argv[])
     app.tabs[app.num_tabs] = t;
     app.active_tab = app.num_tabs;
     app.num_tabs++;
+    app.full_redraw = 1;
     refresh_ui();
     return 0;
 }
@@ -1730,6 +1798,7 @@ static void close_tab(int idx) {
         app.active_tab = 0;
     }
     trim_heap_memory();
+    app.full_redraw = 1;
     app.needs_render = 1;
 }
 
@@ -1779,6 +1848,7 @@ static void split_active_pane(int vertical) {
     app.hovered_split = NULL;
     t->active = new_leaf;
     layout_node(cur, cur->px, cur->py, cur->pw, cur->ph);
+    app.full_redraw = 1;
     refresh_ui();
 }
 
@@ -1817,6 +1887,7 @@ static void close_node(Tab *t, int tab_idx, Node *leaf) {
     free(parent);
 
     layout_node(sibling, px, py, pw, ph);
+    app.full_redraw = 1;
     refresh_ui();
 }
 
@@ -1830,6 +1901,7 @@ static void cycle_active_pane(void) {
     for (int i = 0; i < count; i++) {
         if (leaves[i] == t->active) {
             t->active = leaves[(i + 1) % count];
+            app.full_redraw = 1;
             refresh_ui();
             return;
         }
@@ -2020,6 +2092,7 @@ static void create_buffer(void) {
     } else {
         pango_cairo_update_layout(app.cr, app.pango_layout);
     }
+    app.full_redraw = 1;
 }
 
 static inline void indexed_color_to_rgb(int idx, double *r, double *g, double *b) {
@@ -2129,7 +2202,8 @@ static void sync_size_and_buffer(void) {
 }
 
 static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, double bg_b,
-                              double default_fg_r, double default_fg_g, double default_fg_b) {
+                              double default_fg_r, double default_fg_g, double default_fg_b,
+                              int only_dirty, int *dmg_x1, int *dmg_y1, int *dmg_x2, int *dmg_y2) {
     if (!p || !p->vtscreen || p->cols <= 0 || p->rows <= 0 || p->pw <= 0 || p->ph <= 0) return;
 
     VTermScreenCell *row_cells = ensure_row_cells(p->cols);
@@ -2153,6 +2227,21 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
     double fw_unit = (double)(app.font_width > 0 ? app.font_width : 8);
     double fh_unit = (double)(app.font_height > 0 ? app.font_height : 16);
 
+    pane_ensure_dirty(p);
+    int pane_full = (!only_dirty || p->full_redraw || !p->dirty_rows);
+    VTermPos cursor_pos = { -1, -1 };
+    if (p->scrollback_offset == 0) {
+        vterm_state_get_cursorpos(vterm_obtain_state(p->vterm), &cursor_pos);
+        if (!pane_full && p->last_cursor_valid &&
+            (p->last_cursor_pos.row != cursor_pos.row || p->last_cursor_pos.col != cursor_pos.col)) {
+            pane_mark_row_dirty(p, p->last_cursor_pos.row);
+            pane_mark_row_dirty(p, cursor_pos.row);
+        }
+    }
+
+    int any_drawn = 0;
+    int cursor_row_drawn = pane_full;
+
     cairo_save(app.cr);
     cairo_rectangle(app.cr, (double)p->px, (double)p->py, (double)p->pw, (double)p->ph);
     cairo_clip(app.cr);
@@ -2162,10 +2251,29 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
     }
 
     for (int row = 0; row < p->rows; row++) {
+        if (!pane_full && !p->dirty_rows[row]) continue;
+        if (p->dirty_rows && row < p->dirty_rows_cap) p->dirty_rows[row] = 0;
+        any_drawn = 1;
+        if (row == cursor_pos.row) cursor_row_drawn = 1;
+
         int target_row = row - p->scrollback_offset;
         if (target_row >= p->rows) target_row = p->rows - 1;
         int abs_line = p->scrollback_count + target_row;
         double y = (double)row * fh_unit;
+
+        if (!pane_full) {
+            cairo_set_source_rgb(app.cr, bg_r, bg_g, bg_b);
+            cairo_rectangle(app.cr, 0.0, y, (double)p->pw, fh_unit);
+            cairo_fill(app.cr);
+            int rx1 = p->px;
+            int ry1 = p->py + (int)y;
+            int rx2 = p->px + p->pw;
+            int ry2 = p->py + (int)(y + fh_unit) + 1;
+            if (dmg_x1 && rx1 < *dmg_x1) *dmg_x1 = rx1;
+            if (dmg_y1 && ry1 < *dmg_y1) *dmg_y1 = ry1;
+            if (dmg_x2 && rx2 > *dmg_x2) *dmg_x2 = rx2;
+            if (dmg_y2 && ry2 > *dmg_y2) *dmg_y2 = ry2;
+        }
 
         if (target_row < 0) {
             get_scrollback_line(p, p->scrollback_count + target_row, row_cells, p->cols);
@@ -2367,9 +2475,7 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
         }
     }
 
-    if (p->scrollback_offset == 0) {
-        VTermPos cursor_pos;
-        vterm_state_get_cursorpos(vterm_obtain_state(p->vterm), &cursor_pos);
+    if (p->scrollback_offset == 0 && cursor_row_drawn) {
         if (cursor_pos.row >= 0 && cursor_pos.row < p->rows && cursor_pos.col >= 0 && cursor_pos.col < p->cols) {
             VTermScreenCell cursor_cell;
             vterm_screen_get_cell(p->vtscreen, cursor_pos, &cursor_cell);
@@ -2415,9 +2521,15 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
         }
     }
 
+    if (p->scrollback_offset == 0) {
+        p->last_cursor_pos = cursor_pos;
+        p->last_cursor_valid = 1;
+    }
+    p->full_redraw = 0;
+
     cairo_restore(app.cr);
 
-    if (!p->is_altscreen && p->scrollback_count > 0 && p->pw > SCROLLBAR_WIDTH + 16) {
+    if ((pane_full || any_drawn) && !p->is_altscreen && p->scrollback_count > 0 && p->pw > SCROLLBAR_WIDTH + 16) {
         double content_height = (double)(p->rows * app.font_height);
         if (content_height > 0.0) {
             double total_lines = (double)(p->rows + p->scrollback_count);
@@ -2446,17 +2558,22 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
 
 static void render_node_cairo(Node *node, const Node *active_leaf,
                               double bg_r, double bg_g, double bg_b,
-                              double default_fg_r, double default_fg_g, double default_fg_b) {
+                              double default_fg_r, double default_fg_g, double default_fg_b,
+                              int only_dirty, int *dmg_x1, int *dmg_y1, int *dmg_x2, int *dmg_y2) {
     if (!node) return;
     if (node->type == NODE_LEAF) {
         render_pane_cairo(node->pane, node == active_leaf, bg_r, bg_g, bg_b,
-                          default_fg_r, default_fg_g, default_fg_b);
+                          default_fg_r, default_fg_g, default_fg_b,
+                          only_dirty, dmg_x1, dmg_y1, dmg_x2, dmg_y2);
         return;
     }
 
-    render_node_cairo(node->left, active_leaf, bg_r, bg_g, bg_b, default_fg_r, default_fg_g, default_fg_b);
-    render_node_cairo(node->right, active_leaf, bg_r, bg_g, bg_b, default_fg_r, default_fg_g, default_fg_b);
+    render_node_cairo(node->left, active_leaf, bg_r, bg_g, bg_b, default_fg_r, default_fg_g, default_fg_b,
+                      only_dirty, dmg_x1, dmg_y1, dmg_x2, dmg_y2);
+    render_node_cairo(node->right, active_leaf, bg_r, bg_g, bg_b, default_fg_r, default_fg_g, default_fg_b,
+                      only_dirty, dmg_x1, dmg_y1, dmg_x2, dmg_y2);
 
+    if (only_dirty) return;
     int div_active = (node == app.hovered_split || node == app.dragging_split);
     cairo_set_source_rgba(app.cr, default_fg_r, default_fg_g, default_fg_b, div_active ? 0.65 : 0.25);
     double div_thick = div_active ? 2.0 : 1.0;
@@ -2548,22 +2665,61 @@ static void render(void) {
     double default_fg_g = app.fg_rgb[1];
     double default_fg_b = app.fg_rgb[2];
 
-    cairo_save(app.cr);
-    cairo_set_operator(app.cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgb(app.cr, bg_r, bg_g, bg_b);
-    cairo_paint(app.cr);
-    cairo_restore(app.cr);
-
+    int full = app.full_redraw;
     Tab *t = app.tabs[app.active_tab];
-    if (t && t->root) {
-        render_node_cairo(t->root, t->active, bg_r, bg_g, bg_b,
-                          default_fg_r, default_fg_g, default_fg_b);
+    if (full) {
+        cairo_save(app.cr);
+        cairo_set_operator(app.cr, CAIRO_OPERATOR_SOURCE);
+        cairo_set_source_rgb(app.cr, bg_r, bg_g, bg_b);
+        cairo_paint(app.cr);
+        cairo_restore(app.cr);
+
+        if (t && t->root) {
+            render_node_cairo(t->root, t->active, bg_r, bg_g, bg_b,
+                              default_fg_r, default_fg_g, default_fg_b,
+                              0, NULL, NULL, NULL, NULL);
+        }
+
+        render_tabbar(bg_r, bg_g, bg_b, default_fg_r, default_fg_g, default_fg_b);
+        wl_surface_attach(app.surface, app.buffer, 0, 0);
+        wl_surface_damage_buffer(app.surface, 0, 0, app.buf_width, app.buf_height);
+        app.full_redraw = 0;
+        app.tabbar_dirty = 0;
+    } else {
+        int dmg_x1 = app.buf_width;
+        int dmg_y1 = app.buf_height;
+        int dmg_x2 = 0;
+        int dmg_y2 = 0;
+
+        if (t && t->root) {
+            render_node_cairo(t->root, t->active, bg_r, bg_g, bg_b,
+                              default_fg_r, default_fg_g, default_fg_b,
+                              1, &dmg_x1, &dmg_y1, &dmg_x2, &dmg_y2);
+        }
+
+        if (app.tabbar_dirty) {
+            render_tabbar(bg_r, bg_g, bg_b, default_fg_r, default_fg_g, default_fg_b);
+            int tb_y = app.height - get_tabbar_height();
+            if (0 < dmg_x1) dmg_x1 = 0;
+            if (tb_y < dmg_y1) dmg_y1 = tb_y;
+            if (app.buf_width > dmg_x2) dmg_x2 = app.buf_width;
+            if (app.buf_height > dmg_y2) dmg_y2 = app.buf_height;
+            app.tabbar_dirty = 0;
+        }
+
+        if (dmg_x2 <= dmg_x1 || dmg_y2 <= dmg_y1) {
+            app.needs_render = 0;
+            return;
+        }
+        if (dmg_x1 < 0) dmg_x1 = 0;
+        if (dmg_y1 < 0) dmg_y1 = 0;
+        if (dmg_x2 > app.buf_width) dmg_x2 = app.buf_width;
+        if (dmg_y2 > app.buf_height) dmg_y2 = app.buf_height;
+
+        wl_surface_attach(app.surface, app.buffer, 0, 0);
+        wl_surface_damage_buffer(app.surface, dmg_x1, dmg_y1, dmg_x2 - dmg_x1, dmg_y2 - dmg_y1);
     }
 
-    render_tabbar(bg_r, bg_g, bg_b, default_fg_r, default_fg_g, default_fg_b);
-
-    wl_surface_attach(app.surface, app.buffer, 0, 0);
-    wl_surface_damage_buffer(app.surface, 0, 0, app.buf_width, app.buf_height);
     if (!app.frame_callback) {
         app.frame_callback = wl_surface_frame(app.surface);
         wl_callback_add_listener(app.frame_callback, &frame_listener, NULL);
@@ -2622,6 +2778,7 @@ static void xdg_surface_handle_configure(void *data, struct xdg_surface *xdg_sur
     (void)data;
     xdg_surface_ack_configure(xdg_surface, serial);
     app.configured = 1;
+    app.full_redraw = 1;
     app.needs_render = 1;
     if (app.num_tabs > 0) {
         int size_changed = (!app.buffer || app.buf_width != app.width || app.buf_height != app.height);
@@ -2725,6 +2882,7 @@ static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32
                 if (new_lw > (double)avail - min_px) new_lw = (double)avail - min_px;
                 sn->ratio = new_lw / (double)avail;
                 layout_node(sn, sn->px, sn->py, sn->pw, sn->ph);
+                app.full_redraw = 1;
                 app.needs_render = 1;
             }
         } else if (sn->type == NODE_SPLIT_H) {
@@ -2737,6 +2895,7 @@ static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32
                 if (new_th > (double)avail - min_px) new_th = (double)avail - min_px;
                 sn->ratio = new_th / (double)avail;
                 layout_node(sn, sn->px, sn->py, sn->pw, sn->ph);
+                app.full_redraw = 1;
                 app.needs_render = 1;
             }
         }
@@ -2753,6 +2912,7 @@ static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32
     }
     if (div_hover != app.hovered_split) {
         app.hovered_split = div_hover;
+        app.full_redraw = 1;
         app.needs_render = 1;
     }
     Pane *hp = hover_leaf ? hover_leaf->pane : NULL;
@@ -2781,6 +2941,7 @@ static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32
     if (app.dragging_sb_pane) new_hover_sb = app.dragging_sb_pane;
     if (new_hover_sb != app.hovered_sb_pane) {
         app.hovered_sb_pane = new_hover_sb;
+        app.full_redraw = 1;
         app.needs_render = 1;
     }
 
@@ -2796,6 +2957,7 @@ static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32
             if (new_offset > dp->scrollback_count) new_offset = dp->scrollback_count;
             if (new_offset != dp->scrollback_offset) {
                 dp->scrollback_offset = new_offset;
+                pane_mark_all_dirty(dp);
                 app.needs_render = 1;
             }
         }
@@ -2818,6 +2980,7 @@ static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32
             sp->sel_end_line = line;
             sp->sel_end_col = col;
             sp->sel_moved = 1;
+            pane_mark_all_dirty(sp);
         }
         app.needs_render = 1;
         return;
@@ -2832,6 +2995,7 @@ static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32
             if (new_offset > mp->scrollback_count) new_offset = mp->scrollback_count;
             if (new_offset != mp->scrollback_offset) {
                 mp->scrollback_offset = new_offset;
+                pane_mark_all_dirty(mp);
                 app.needs_render = 1;
             }
         }
@@ -2865,6 +3029,7 @@ static void pointer_handle_button(void *data, struct wl_pointer *pointer, uint32
                     app.mouse_x >= app.tabs[i]->bar_x1 &&
                     app.mouse_x <= app.tabs[i]->bar_x2) {
                     app.active_tab = i;
+                    app.full_redraw = 1;
                     app.needs_render = 1;
                     break;
                 }
@@ -2895,6 +3060,7 @@ static void pointer_handle_button(void *data, struct wl_pointer *pointer, uint32
 
             if (target != t->active) {
                 t->active = target;
+                app.full_redraw = 1;
                 app.needs_render = 1;
             }
 
@@ -3019,6 +3185,7 @@ static void pointer_handle_axis(void *data, struct wl_pointer *pointer, uint32_t
         if (new_offset > p->scrollback_count) new_offset = p->scrollback_count;
         if (new_offset != p->scrollback_offset) {
             p->scrollback_offset = new_offset;
+            pane_mark_all_dirty(p);
         }
         if (app.sel_pane == p && p->sel_dragging) {
             int line, col;
@@ -3057,6 +3224,7 @@ static void pointer_handle_axis_discrete(void *data, struct wl_pointer *pointer,
         if (new_offset > p->scrollback_count) new_offset = p->scrollback_count;
         if (new_offset != p->scrollback_offset) {
             p->scrollback_offset = new_offset;
+            pane_mark_all_dirty(p);
         }
         if (app.sel_pane == p && p->sel_dragging) {
             int line, col;
@@ -3149,6 +3317,7 @@ static int ctrl_sym_to_byte(xkb_keysym_t sym, char *out) {
 
 static int handle_prefix_command(xkb_keysym_t sym, xkb_keysym_t latin_sym, int ctrl, char utf8_ch) {
     app.prefix_mode = 0;
+    app.tabbar_dirty = 1;
     app.needs_render = 1;
 
     Pane *ap = active_pane();
@@ -3179,22 +3348,26 @@ static int handle_prefix_command(xkb_keysym_t sym, xkb_keysym_t latin_sym, int c
     } else if (cmd == KEY_NEXT_TAB) {
         if (app.num_tabs > 1) {
             app.active_tab = (app.active_tab + 1) % app.num_tabs;
+            app.full_redraw = 1;
             refresh_ui();
         }
     } else if (cmd == KEY_PREV_TAB) {
         if (app.num_tabs > 1) {
             app.active_tab = (app.active_tab - 1 + app.num_tabs) % app.num_tabs;
+            app.full_redraw = 1;
             refresh_ui();
         }
     } else if (cmd >= '1' && cmd <= '9') {
         int target = cmd - '1';
         if (target < app.num_tabs) {
             app.active_tab = target;
+            app.full_redraw = 1;
             refresh_ui();
         }
     } else if (cmd == '0') {
         if (app.num_tabs >= 10) {
             app.active_tab = 9;
+            app.full_redraw = 1;
             refresh_ui();
         }
     } else if (cmd == KEY_SPLIT_V) {
@@ -3260,6 +3433,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
             (bind_sym == XKB_KEY_s || latin_lo == XKB_KEY_s ||
              sym == XKB_KEY_Cyrillic_yeru || sym == XKB_KEY_Cyrillic_YERU)) {
             app.prefix_mode = 1;
+            app.tabbar_dirty = 1;
             app.needs_render = 1;
             app.held_keycode = 0;
             app.held_bytes_len = 0;
@@ -3330,6 +3504,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
 
         if (ctrl && !alt && !shift && (bind_sym == XKB_KEY_c || latin_lo == XKB_KEY_c || sym == XKB_KEY_Cyrillic_es || sym == XKB_KEY_Cyrillic_ES)) {
             if (app.sel_pane) {
+                pane_mark_all_dirty(app.sel_pane);
                 app.sel_pane->sel_active = 0;
                 app.sel_pane->sel_dragging = 0;
                 app.sel_pane = NULL;
@@ -3350,6 +3525,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
 
         if (ap->scrollback_offset > 0 && !ctrl && !alt) {
             ap->scrollback_offset = 0;
+            pane_mark_all_dirty(ap);
             app.needs_render = 1;
         }
 
@@ -3391,6 +3567,7 @@ static void keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial, ui
 
         if (len > 0) {
             if (app.sel_pane) {
+                pane_mark_all_dirty(app.sel_pane);
                 app.sel_pane->sel_active = 0;
                 app.sel_pane->sel_dragging = 0;
                 app.sel_pane = NULL;
@@ -3436,6 +3613,7 @@ static void keyboard_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl
 static void keyboard_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *k2) {
     (void)d; (void)k; (void)sf; (void)k2;
     app.last_input_serial = s;
+    app.full_redraw = 1;
     refresh_ui();
 }
 
@@ -3710,6 +3888,7 @@ int main(int argc, char *argv[]) {
                     sp->sel_end_line = line;
                     sp->sel_end_col = col;
                     sp->sel_moved = 1;
+                    pane_mark_all_dirty(sp);
                     app.needs_render = 1;
                 }
                 app.last_autoscroll_ms = now;

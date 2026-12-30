@@ -2246,6 +2246,15 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
     cairo_rectangle(app.cr, (double)p->px, (double)p->py, (double)p->pw, (double)p->ph);
     cairo_clip(app.cr);
     cairo_translate(app.cr, (double)p->px, (double)p->py);
+    if (only_dirty && p->full_redraw) {
+        cairo_set_source_rgb(app.cr, bg_r, bg_g, bg_b);
+        cairo_rectangle(app.cr, 0.0, 0.0, (double)p->pw, (double)p->ph);
+        cairo_fill(app.cr);
+        if (dmg_x1 && p->px < *dmg_x1) *dmg_x1 = p->px;
+        if (dmg_y1 && p->py < *dmg_y1) *dmg_y1 = p->py;
+        if (dmg_x2 && p->px + p->pw > *dmg_x2) *dmg_x2 = p->px + p->pw;
+        if (dmg_y2 && p->py + p->ph > *dmg_y2) *dmg_y2 = p->py + p->ph;
+    }
     if (app.scaled_font) {
         cairo_set_scaled_font(app.cr, app.scaled_font);
     }

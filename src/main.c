@@ -2246,7 +2246,7 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
     cairo_rectangle(app.cr, (double)p->px, (double)p->py, (double)p->pw, (double)p->ph);
     cairo_clip(app.cr);
     cairo_translate(app.cr, (double)p->px, (double)p->py);
-    if (only_dirty && p->full_redraw) {
+    if (only_dirty && pane_full) {
         cairo_set_source_rgb(app.cr, bg_r, bg_g, bg_b);
         cairo_rectangle(app.cr, 0.0, 0.0, (double)p->pw, (double)p->ph);
         cairo_fill(app.cr);
@@ -2555,12 +2555,40 @@ static void render_pane_cairo(Pane *p, int is_active, double bg_r, double bg_g, 
             double active_sb_width = is_hovered ? (sb_w + 2) : sb_w;
             double render_sb_x = (double)(p->px + p->pw) - active_sb_width - 2;
 
-            cairo_set_source_rgba(app.cr, 0.5, 0.5, 0.5, is_hovered ? 0.35 : 0.15);
+            double clear_sb_w = sb_w + 4.0;
+            double clear_sb_x = (double)(p->px + p->pw) - clear_sb_w;
+            double track_a = is_hovered ? 0.35 : 0.15;
+            double thumb_a = is_hovered ? 0.9 : 0.5;
+            double tr_r = bg_r * (1.0 - track_a) + 0.5 * track_a;
+            double tr_g = bg_g * (1.0 - track_a) + 0.5 * track_a;
+            double tr_b = bg_b * (1.0 - track_a) + 0.5 * track_a;
+            double th_r = tr_r * (1.0 - thumb_a) + 0.9 * thumb_a;
+            double th_g = tr_g * (1.0 - thumb_a) + 0.9 * thumb_a;
+            double th_b = tr_b * (1.0 - thumb_a) + 0.9 * thumb_a;
+
+            cairo_save(app.cr);
+            cairo_set_operator(app.cr, CAIRO_OPERATOR_SOURCE);
+            cairo_set_source_rgb(app.cr, bg_r, bg_g, bg_b);
+            cairo_rectangle(app.cr, clear_sb_x, (double)p->py, clear_sb_w, content_height);
+            cairo_fill(app.cr);
+            cairo_set_source_rgb(app.cr, tr_r, tr_g, tr_b);
             cairo_rectangle(app.cr, render_sb_x, (double)p->py, active_sb_width, content_height);
             cairo_fill(app.cr);
-            cairo_set_source_rgba(app.cr, 0.9, 0.9, 0.9, is_hovered ? 0.9 : 0.5);
+            cairo_set_source_rgb(app.cr, th_r, th_g, th_b);
             cairo_rectangle(app.cr, render_sb_x, (double)p->py + thumb_y, active_sb_width, thumb_height);
             cairo_fill(app.cr);
+            cairo_restore(app.cr);
+
+            if (only_dirty) {
+                int sbx1 = (int)clear_sb_x;
+                int sby1 = p->py;
+                int sbx2 = p->px + p->pw;
+                int sby2 = p->py + (int)content_height + 1;
+                if (dmg_x1 && sbx1 < *dmg_x1) *dmg_x1 = sbx1;
+                if (dmg_y1 && sby1 < *dmg_y1) *dmg_y1 = sby1;
+                if (dmg_x2 && sbx2 > *dmg_x2) *dmg_x2 = sbx2;
+                if (dmg_y2 && sby2 > *dmg_y2) *dmg_y2 = sby2;
+            }
         }
     }
 }
@@ -2854,12 +2882,14 @@ static void pointer_handle_leave(void *data, struct wl_pointer *pointer, uint32_
         app.needs_render = 1;
     }
     if (app.sel_pane && app.sel_pane->sel_dragging) {
-        app.sel_pane->sel_dragging = 0;
-        if (!(app.sel_pane->sel_moved ||
-              app.sel_pane->sel_start_line != app.sel_pane->sel_end_line ||
-              app.sel_pane->sel_start_col != app.sel_pane->sel_end_col)) {
-            app.sel_pane->sel_active = 0;
+        Pane *sp = app.sel_pane;
+        sp->sel_dragging = 0;
+        if (!sp->sel_moved &&
+            sp->sel_start_line == sp->sel_end_line &&
+            sp->sel_start_col == sp->sel_end_col) {
+            sp->sel_active = 0;
             app.sel_pane = NULL;
+            pane_mark_all_dirty(sp);
         }
         app.needs_render = 1;
     }
@@ -2989,6 +3019,7 @@ static void pointer_handle_motion(void *data, struct wl_pointer *pointer, uint32
             sp->sel_end_line = line;
             sp->sel_end_col = col;
             sp->sel_moved = 1;
+            sp->sel_active = 1;
             pane_mark_all_dirty(sp);
         }
         app.needs_render = 1;
@@ -3099,13 +3130,16 @@ static void pointer_handle_button(void *data, struct wl_pointer *pointer, uint32
             }
 
             if (app.alt_pressed) {
-                if (app.sel_pane && app.sel_pane != p) {
+                if (app.sel_pane) {
+                    if (app.sel_pane->sel_active) {
+                        pane_mark_all_dirty(app.sel_pane);
+                    }
                     app.sel_pane->sel_active = 0;
                     app.sel_pane->sel_dragging = 0;
                 }
                 int abs_line;
                 mouse_to_abs_pos(p, app.mouse_x, app.mouse_y, &abs_line, &col);
-                p->sel_active = 1;
+                p->sel_active = 0;
                 p->sel_dragging = 1;
                 p->sel_moved = 0;
                 p->sel_start_line = abs_line;
@@ -3119,6 +3153,7 @@ static void pointer_handle_button(void *data, struct wl_pointer *pointer, uint32
             }
 
             if (app.sel_pane && !p->mouse_reporting) {
+                pane_mark_all_dirty(app.sel_pane);
                 app.sel_pane->sel_active = 0;
                 app.sel_pane->sel_dragging = 0;
                 app.sel_pane = NULL;
@@ -3139,9 +3174,10 @@ static void pointer_handle_button(void *data, struct wl_pointer *pointer, uint32
             if (app.sel_pane && app.sel_pane->sel_dragging) {
                 Pane *sp = app.sel_pane;
                 sp->sel_dragging = 0;
-                if (!(sp->sel_moved || sp->sel_start_line != sp->sel_end_line || sp->sel_start_col != sp->sel_end_col)) {
+                if (!sp->sel_moved && sp->sel_start_line == sp->sel_end_line && sp->sel_start_col == sp->sel_end_col) {
                     sp->sel_active = 0;
                     app.sel_pane = NULL;
+                    pane_mark_all_dirty(sp);
                 }
                 app.needs_render = 1;
                 return;
@@ -3202,6 +3238,7 @@ static void pointer_handle_axis(void *data, struct wl_pointer *pointer, uint32_t
             p->sel_end_line = line;
             p->sel_end_col = col;
             p->sel_moved = 1;
+            p->sel_active = 1;
         }
         app.needs_render = 1;
     }
@@ -3241,6 +3278,7 @@ static void pointer_handle_axis_discrete(void *data, struct wl_pointer *pointer,
             p->sel_end_line = line;
             p->sel_end_col = col;
             p->sel_moved = 1;
+            p->sel_active = 1;
         }
         app.needs_render = 1;
     }
@@ -3607,9 +3645,10 @@ static void keyboard_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl
     if (app.sel_pane && app.sel_pane->sel_dragging) {
         Pane *sp = app.sel_pane;
         sp->sel_dragging = 0;
-        if (!(sp->sel_moved || sp->sel_start_line != sp->sel_end_line || sp->sel_start_col != sp->sel_end_col)) {
+        if (!sp->sel_moved && sp->sel_start_line == sp->sel_end_line && sp->sel_start_col == sp->sel_end_col) {
             sp->sel_active = 0;
             app.sel_pane = NULL;
+            pane_mark_all_dirty(sp);
         }
         app.needs_render = 1;
     }
@@ -3897,6 +3936,7 @@ int main(int argc, char *argv[]) {
                     sp->sel_end_line = line;
                     sp->sel_end_col = col;
                     sp->sel_moved = 1;
+                    sp->sel_active = 1;
                     pane_mark_all_dirty(sp);
                     app.needs_render = 1;
                 }
